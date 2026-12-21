@@ -5,9 +5,11 @@
 1. Каталог: обложка этой книги и обложки других изданий (ссылки передаёт вызывающий код).
 2. Open Library: обложка из записи, название которой совпадает с книгой.
 3. Google Books API: обложка из записи, название которой совпадает с книгой.
-4. Поиск картинок в интернете (ddgs): картинки со страниц про эту книгу и с книжных сайтов.
+4. Поиск картинок в интернете (ddgs). Используется, только если в каталоге нашлось меньше
+   WEB_SKIP_IF_LOCAL_AT_LEAST обложек, и только для страниц, явно относящихся к этой книге.
 
 Все обложки приводятся к пропорциям 3:4 и сохраняются как JPEG 1236x1648 (Kindle Paperwhite).
+Визуально одинаковые обложки (одна и та же картинка в разном разрешении) показываются один раз.
 """
 import asyncio
 import hashlib
@@ -26,10 +28,10 @@ try:
 except ImportError:
     DDGS = None
 
-VERSION = "v6"
+VERSION = "v7"
 
 WANT = 3                        # сколько обложек показывать пользователю
-SKIP_WEB_IF_LOCAL = False       # True: если в каталоге нашлась хотя бы одна обложка, интернет не используется
+WEB_SKIP_IF_LOCAL_AT_LEAST = 2  # если в каталоге нашлось столько обложек, интернет-поиск картинок пропускается
 SEARCH_RESULTS = 40             # сколько картинок запрашивать у поисковика за один запрос
 MAX_DOWNLOAD_TRIES = 15         # максимум картинок из поиска, которые пробуем скачать
 BATCH = 5                       # сколько картинок качаем одновременно
@@ -42,6 +44,7 @@ MIN_LOCAL_W = 120
 MIN_LOCAL_H = 160
 MIN_KEYWORD_LEN = 3
 MAX_KEYWORDS = 4
+HASH_DISTANCE = 25              # из 256 бит: меньше или равно — картинки считаются одинаковыми
 
 # Целевой размер: Kindle Paperwhite, пропорции 3:4
 TARGET_W = 1236
@@ -219,11 +222,11 @@ def relevance(item: Dict, keywords: List[str], a_tokens: List[str]) -> int:
     Оценивает, насколько найденная картинка относится к книге. 0 — не использовать.
     
     Алгоритм:
-        1. Сильное совпадение: на странице есть главное слово названия (10 и больше;
-           дополнительно за остальные слова названия и за автора)
-        2. Среднее: страница на сайте книжного магазина или базы книг (5, 6 если есть автор)
-        3. Слабое: на странице есть любое слово названия и слово из имени автора (3)
-        4. Иначе 0
+        1. Берёт слова из заголовка страницы, её адреса и названия сайта
+        2. Без главного слова названия картинка отбрасывается (0), даже если сайт «книжный»
+        3. Если есть ВСЕ слова названия и (имя автора или книжный сайт), оценка 10 и выше
+        4. Если сайт из TRUSTED_DOMAINS и есть главное слово названия, оценка 5
+        5. Остальное отбрасывается
     
     Args:
         item: Результат поиска ddgs (поля title, url, source)
@@ -233,6 +236,8 @@ def relevance(item: Dict, keywords: List[str], a_tokens: List[str]) -> int:
     Returns:
         int: Оценка релевантности
     """
+    if not keywords:
+        return 0
     url = item.get('url', '') or ''
     words = _words(f"{item.get('title', '')}{url}{item.get('source', '')}")
 
@@ -240,15 +245,17 @@ def relevance(item: Dict, keywords: List[str], a_tokens: List[str]) -> int:
         stem = _stem(word)
         return any(w.startswith(stem) for w in words)
 
-    kw_hits = sum(1 for kw in keywords if has(kw))
-    author_hit = any(has(t) for t in a_tokens)
+    if not has(max(keywords, key=len)):
+        return 0
 
-    if keywords and has(max(keywords, key=len)):
-        return 10 + kw_hits + (3 if author_hit else 0)
-    if is_trusted(url):
-        return 5 + (1 if author_hit else 0)
-    if kw_hits and author_hit:
-        return 3
+    all_keywords = all(has(kw) for kw in keywords)
+    author_hit = any(has(t) for t in a_tokens)
+    trusted = is_trusted(url)
+
+    if all_keywords and (author_hit or trusted):
+        return 10 + (3 if author_hit else 0) + (2 if trusted else 0)
+    if trusted:
+        return 5
     return 0
 
 
@@ -351,7 +358,8 @@ async def _google_books_covers(session: aiohttp.ClientSession, title: str, autho
     Алгоритм:
         1. Ищет книгу по заголовку и автору на русском языке, затем без ограничения языка
         2. Оставляет записи, в названии которых есть все ключевые слова
-        3. Для каждой записи берёт самую крупную обложку и добавляет версию zoom=0 (крупнее)
+        3. Для каждой записи берёт самую крупную обложку; крупная версия (zoom=0) пробуется
+           первой, а исходная — только если крупная не скачалась
     
     Args:
         session: HTTP сессия
@@ -360,7 +368,7 @@ async def _google_books_covers(session: aiohttp.ClientSession, title: str, autho
         keywords: Ключевые слова названия
         
     Returns:
-        List[Dict]: Кандидаты {'image': URL, 'label': источник}
+        List[Dict]: Кандидаты {'image': URL, 'alt': [запасные URL], 'label': источник}
     """
     base_q = f"intitle:{clean_title(title)}"
     attempts = []
@@ -383,7 +391,6 @@ async def _google_books_covers(session: aiohttp.ClientSession, title: str, autho
             continue
 
         items: List[Dict] = []
-        volumes = 0
         for entry in (data or {}).get('items', []):
             info = entry.get('volumeInfo', {}) or {}
             links = info.get('imageLinks') or {}
@@ -393,13 +400,12 @@ async def _google_books_covers(session: aiohttp.ClientSession, title: str, autho
                 continue
             if score_text(info.get('title', ''), keywords) < len(keywords):
                 continue
-            for variant in _google_variants(url):
-                items.append({'image': variant, 'label': 'Google Books'})
-            volumes += 1
-            if volumes >= WANT:
+            variants = _google_variants(url)
+            items.append({'image': variants[0], 'alt': variants[1:], 'label': 'Google Books'})
+            if len(items) >= WANT:
                 break
         if items:
-            logger.info(f"[COVER] Google Books: подходящих записей {volumes} ({params.get('q')})")
+            logger.info(f"[COVER] Google Books: подходящих записей {len(items)} ({params.get('q')})")
             return items
 
     logger.info("[COVER] Google Books: ничего не найдено")
@@ -577,6 +583,29 @@ def _to_cover_jpeg(data: bytes, min_w: int, min_h: int) -> Optional[bytes]:
     return out.getvalue()
 
 
+def _ahash(jpeg: bytes) -> Optional[int]:
+    """
+    Считает «отпечаток» картинки (average hash 16x16, 256 бит): одинаковые по виду картинки
+    в разном разрешении дают близкие отпечатки.
+    
+    Args:
+        jpeg: Байты картинки
+        
+    Returns:
+        Optional[int]: Отпечаток или None, если картинку не удалось открыть
+    """
+    try:
+        img = Image.open(BytesIO(jpeg)).convert('L').resize((16, 16), Image.Resampling.BOX)
+    except Exception:
+        return None
+    pixels = img.tobytes()
+    avg = sum(pixels) / len(pixels)
+    bits = 0
+    for p in pixels:
+        bits = (bits << 1) | (1 if p >= avg else 0)
+    return bits
+
+
 async def _download(session: aiohttp.ClientSession, url: str, min_bytes: int,
                     min_w: int, min_h: int, verbose: bool = False) -> Optional[Tuple[bytes, str]]:
     """
@@ -630,16 +659,40 @@ async def _download(session: aiohttp.ClientSession, url: str, min_bytes: int,
     return (jpeg, 'jpg') if jpeg else None
 
 
-async def _collect(items: List[Dict], covers: List[Dict], seen_hashes: set,
+async def _download_first(session: aiohttp.ClientSession, item: Dict, min_bytes: int,
+                          min_w: int, min_h: int, verbose: bool) -> Optional[Tuple[bytes, str]]:
+    """
+    Скачивает картинку кандидата; если основная ссылка не сработала, пробует запасные (item['alt']).
+    
+    Args:
+        session: HTTP сессия
+        item: Кандидат с ключами 'image' и, возможно, 'alt'
+        min_bytes: Минимальный размер файла
+        min_w: Минимальная ширина картинки
+        min_h: Минимальная высота картинки
+        verbose: Писать ли в лог причину неудачи
+        
+    Returns:
+        Optional[Tuple[bytes, str]]: (JPEG-байты, 'jpg') или None
+    """
+    for url in [item['image']] + list(item.get('alt') or []):
+        res = await _download(session, url, min_bytes, min_w, min_h, verbose=verbose)
+        if res:
+            return res
+    return None
+
+
+async def _collect(items: List[Dict], covers: List[Dict], seen_hashes: set, seen_ahashes: list,
                    session: aiohttp.ClientSession, want: int, local: bool = False):
     """
     Скачивает кандидатов пачками и добавляет рабочие картинки в covers, пока не наберётся want.
-    Одинаковые картинки (например, одна обложка у нескольких изданий) добавляются один раз.
+    Дубликаты (одинаковые файлы и визуально одинаковые картинки) добавляются один раз.
     
     Args:
-        items: Кандидаты по порядку (словари с ключами 'image' — URL и 'label' — источник)
+        items: Кандидаты по порядку (словари с ключами 'image', 'alt', 'label')
         covers: Список найденных обложек (изменяется)
-        seen_hashes: Хэши уже добавленных картинок (изменяется)
+        seen_hashes: SHA1 уже добавленных картинок (изменяется)
+        seen_ahashes: Отпечатки уже добавленных картинок (изменяется)
         session: HTTP сессия
         want: Сколько обложек нужно
         local: True для картинок из каталога (допускаются небольшие размеры)
@@ -651,7 +704,7 @@ async def _collect(items: List[Dict], covers: List[Dict], seen_hashes: set,
     for start in range(0, len(items), BATCH):
         batch = items[start:start + BATCH]
         results = await asyncio.gather(
-            *[_download(session, it['image'], min_bytes, min_w, min_h, verbose=local) for it in batch]
+            *[_download_first(session, it, min_bytes, min_w, min_h, local) for it in batch]
         )
         for item, res in zip(batch, results):
             if not res:
@@ -660,7 +713,13 @@ async def _collect(items: List[Dict], covers: List[Dict], seen_hashes: set,
             digest = hashlib.sha1(data).hexdigest()
             if digest in seen_hashes:
                 continue
+            ahash = await asyncio.to_thread(_ahash, data)
+            if ahash is not None and any(bin(ahash ^ k).count('1') <= HASH_DISTANCE for k in seen_ahashes):
+                logger.info(f"[COVER] пропущен дубликат ({item.get('label', '')})")
+                continue
             seen_hashes.add(digest)
+            if ahash is not None:
+                seen_ahashes.append(ahash)
             covers.append({'data': data, 'ext': ext, 'width': TARGET_W, 'height': TARGET_H,
                            'label': item.get('label', '')})
             if len(covers) >= want:
@@ -674,9 +733,10 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
     
     Алгоритм:
         1. Обложки из каталога (эта книга и другие издания), переданные в local_sources
-        2. Если их меньше want (и не включён SKIP_WEB_IF_LOCAL), Open Library
-        3. Затем Google Books
-        4. Затем поиск картинок: страницы оцениваются по релевантности, нерелевантные отбрасываются
+        2. Open Library, затем Google Books (записи проверяются по названию)
+        3. Если в каталоге нашлось WEB_SKIP_IF_LOCAL_AT_LEAST обложек или больше,
+           поиск картинок в интернете пропускается
+        4. Иначе поиск картинок: страницы оцениваются по релевантности, нерелевантные отбрасываются
         5. Отбор по размеру (сначала строгие требования, затем смягчённые), скачивание,
            обрезка до 3:4, удаление дубликатов
         6. Остановка, когда набрано want обложек или исчерпан лимит попыток
@@ -696,34 +756,38 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
     covers: List[Dict] = []
     seen_urls: set = set()
     seen_hashes: set = set()
+    seen_ahashes: list = []
     tried = 0
 
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout, headers={'User-Agent': USER_AGENT}) as session:
         if local_sources:
             items = [{'image': s['url'], 'label': s.get('label', '')} for s in local_sources if s.get('url')]
-            await _collect(items, covers, seen_hashes, session, want, local=True)
+            await _collect(items, covers, seen_hashes, seen_ahashes, session, want, local=True)
             logger.info(f"[COVER] из каталога: источников {len(items)}, уникальных обложек {len(covers)}")
             if len(covers) >= want:
                 return covers
-            if covers and SKIP_WEB_IF_LOCAL:
-                logger.info("[COVER] SKIP_WEB_IF_LOCAL: интернет не используется")
-                return covers
+        local_count = len(covers)
 
         if not keywords:
             logger.warning(f"[COVER] из названия '{title}' не получилось выделить ключевые слова")
             return covers
 
         ol_items = await _openlibrary_covers(session, title, authors, keywords)
-        await _collect(ol_items, covers, seen_hashes, session, want)
+        await _collect(ol_items, covers, seen_hashes, seen_ahashes, session, want)
         logger.info(f"[COVER] после Open Library: {len(covers)}")
         if len(covers) >= want:
             return covers
 
         gb_items = await _google_books_covers(session, title, authors, keywords)
-        await _collect(gb_items, covers, seen_hashes, session, want)
+        await _collect(gb_items, covers, seen_hashes, seen_ahashes, session, want)
         logger.info(f"[COVER] после Google Books: {len(covers)}")
         if len(covers) >= want:
+            return covers
+
+        if local_count >= WEB_SKIP_IF_LOCAL_AT_LEAST:
+            logger.info(f"[COVER] в каталоге найдено обложек: {local_count}, "
+                        f"поиск картинок в интернете пропущен")
             return covers
 
         if DDGS is None:
@@ -759,7 +823,7 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
                 if not group:
                     continue
                 tried += len(group)
-                await _collect(group, covers, seen_hashes, session, want)
+                await _collect(group, covers, seen_hashes, seen_ahashes, session, want)
                 if len(covers) >= want:
                     logger.info(f"[COVER] готово: {len(covers)} обложек")
                     return covers
