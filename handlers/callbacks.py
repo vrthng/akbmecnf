@@ -4,11 +4,9 @@
 import base64
 import json
 import os
-
 from aiogram import types
 from aiogram.types import FSInputFile
-
-from handlers.search import search_books
+from handlers.search import search_books, pending_queries, AUTHOR_PREFIX
 from keyboards.builders import build_book_formats_keyboard
 from opds_client import FlibustaOPDS
 from services.cache import CacheService
@@ -37,12 +35,66 @@ def extract_book_id_from_callback(callback_data: str) -> str:
         return None
 
     book_id_or_data = parts[1]
+
     try:
         book_data_json = base64.b64decode(book_id_or_data.encode('ascii')).decode('utf-8')
         book_data = json.loads(book_data_json)
         return book_data.get('id')
     except:
         return book_id_or_data
+
+
+async def process_mode_callback(
+        callback: types.CallbackQuery,
+        opds: FlibustaOPDS,
+        cache_service: CacheService
+):
+    """
+    Обработчик выбора режима поиска («Поиск по книге» / «Поиск по автору»).
+    
+    Алгоритм:
+        1. Отвечает на callback-запрос
+        2. Определяет режим по данным callback (mode_book / mode_author)
+        3. Достаёт запомненный запрос пользователя
+        4. Если запрос не найден (например, бот перезапускался), просит отправить его заново
+        5. Удаляет сообщение с кнопками выбора
+        6. Запускает поиск в выбранном режиме
+    
+    Args:
+        callback: Объект callback-запроса от пользователя
+        opds: Клиент OPDS для работы с Flibusta
+        cache_service: Сервис кэширования результатов
+    """
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Ошибка при ответе на callback: {e}")
+
+    user_id = callback.from_user.id
+    mode = "author" if callback.data == "mode_author" else "book"
+    query = pending_queries.get(user_id)
+
+    logger.info(f"Выбран режим поиска '{mode}' пользователем {user_id}, запрос='{query}'")
+
+    if not query:
+        try:
+            await callback.message.edit_text(
+                "⚠️ Запрос устарел. Отправьте название книги или имя автора заново."
+            )
+        except Exception as e:
+            logger.debug(f"Ошибка при обновлении сообщения: {e}")
+        return
+
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        logger.debug(f"Не удалось удалить сообщение выбора режима: {e}")
+
+    await search_books(
+        callback.message, query,
+        opds=opds, cache_service=cache_service,
+        mode=mode, user_id=user_id
+    )
 
 
 async def process_page_callback(
@@ -55,11 +107,12 @@ async def process_page_callback(
     
     Алгоритм:
         1. Отвечает на callback-запрос
-        2. Извлекает user_id, query и номер страницы из данных
+        2. Извлекает user_id, ключ запроса и номер страницы из данных
+           (ключ с префиксом AUTHOR_PREFIX означает поиск по автору)
         3. Получает закэшированные результаты поиска
         4. Если результаты есть, формирует текст и клавиатуру для нужной страницы
         5. Обновляет сообщение с новыми результатами
-        6. Если результатов нет, выполняет новый поиск
+        6. Если результатов нет, выполняет новый поиск в том же режиме
     
     Args:
         callback: Объект callback-запроса от пользователя
@@ -77,13 +130,14 @@ async def process_page_callback(
         query_page = parts[2]
         last_underscore = query_page.rfind("_")
         if last_underscore > 0:
-            query = query_page[:last_underscore]
+            query = query_page[:last_underscore]  # ключ кэша (для автора с префиксом)
             page = int(query_page[last_underscore + 1:])
-            logger.debug(f"Обработка пагинации: пользователь {user_id}, запрос '{query}', страница {page}")
+
+            logger.debug(f"Обработка пагинации: пользователь {user_id}, ключ '{query}', страница {page}")
 
             results = cache_service.get_search_results(user_id, query)
             if results:
-                logger.debug(f"Найдены закэшированные результаты для пользователя {user_id}, запрос '{query}'")
+                logger.debug(f"Найдены закэшированные результаты для пользователя {user_id}, ключ '{query}'")
                 import config
                 from keyboards.builders import build_results_keyboard
                 from handlers.search import build_results_text
@@ -106,9 +160,21 @@ async def process_page_callback(
                     parse_mode="HTML"
                 )
             else:
-                logger.info(f"Кэш пуст для пользователя {user_id}, запрос '{query}', выполняется новый поиск")
+                logger.info(f"Кэш пуст для пользователя {user_id}, ключ '{query}', выполняется новый поиск")
                 await callback.message.edit_text("⏳ Обновляю результаты поиска...")
-                await search_books(callback.message, query, page=0, opds=opds, cache_service=cache_service)
+
+                if query.startswith(AUTHOR_PREFIX):
+                    mode = "author"
+                    real_query = query[len(AUTHOR_PREFIX):]
+                else:
+                    mode = "book"
+                    real_query = query
+
+                await search_books(
+                    callback.message, real_query, page=0,
+                    opds=opds, cache_service=cache_service,
+                    mode=mode, user_id=user_id
+                )
 
 
 async def process_book_callback(
@@ -152,7 +218,6 @@ async def process_book_callback(
 
         # Ищем книгу в кэше
         book_info = cache_service.find_book_in_cache(book_id, opds)
-
         if not book_info:
             logger.debug(f"Книга {book_id} не найдена в кэше, запрос через OPDS API")
             book_info = await opds.get_book_info(book_id)
@@ -183,13 +248,11 @@ async def process_book_callback(
         if not authors:
             authors = 'Неизвестный автор'
 
-        text = f"📖 <b>{title}</b>\n\n"
-
+        text = f"📖 **{title}**\n\n"
         if authors and authors != 'Неизвестный автор':
-            text += f"👤 <b>Автор:</b> {authors}\n\n"
+            text += f"👤 **Автор:** {authors}\n\n"
 
-        text += f"📄 <b>Доступные форматы:</b>\n"
-
+        text += f"📄 **Доступные форматы:**\n"
         if not available_formats:
             text += "\n\n⚠️ Информация о доступных форматах не найдена. Используйте кнопку \"Открыть на Flibusta\" для проверки."
 
@@ -222,8 +285,8 @@ async def process_book_callback(
                 reply_markup=keyboard.as_markup(),
                 parse_mode="HTML"
             )
-        logger.info(f"Информация о книге {book_id} успешно отправлена пользователю {callback.from_user.id}")
 
+        logger.info(f"Информация о книге {book_id} успешно отправлена пользователю {callback.from_user.id}")
     except Exception as e:
         logger.error(f"Ошибка при обработке callback для книги: {e}", exc_info=True)
         await callback.message.answer(
@@ -271,6 +334,7 @@ async def process_download_callback(
 
         book_id = extract_book_id_from_callback(callback.data)
         file_type = parts[2] if len(parts) > 2 else 'fb2'
+
         logger.info(f"Начало загрузки книги: ID={book_id}, формат={file_type}, пользователь={callback.from_user.id}")
 
         if not book_id:
@@ -279,7 +343,6 @@ async def process_download_callback(
             return
 
         book_info_for_filename = cache_service.get_book_info_for_download(book_id)
-
         if not book_info_for_filename:
             book_info_for_filename = await opds.get_book_info(book_id)
             if book_info_for_filename:
@@ -332,7 +395,6 @@ async def process_download_callback(
                 logger.debug(f"Ошибка при ответе на callback: {e}")
         else:
             logger.warning(f"Ошибка загрузки книги {book_id} в формате {file_type}: {error_msg}")
-
     except Exception as e:
         logger.error(f"Критическая ошибка при загрузке книги: {e}", exc_info=True)
         await callback.message.answer(
@@ -356,6 +418,7 @@ async def process_back_callback(callback: types.CallbackQuery):
         await callback.answer()
     except Exception as e:
         logger.debug(f"Ошибка при ответе на callback: {e}")
+
     await callback.message.answer(
         "🔍 Введите название книги или имя автора для поиска."
     )
