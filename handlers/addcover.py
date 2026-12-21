@@ -1,6 +1,6 @@
 """
 Обложка для EPUB: подбор вариантов (каталог, другие издания, интернет) или загрузка своей картинки,
-затем вставка выбранной обложки в файл.
+затем вставка выбранной обложки в файл. Пропорции картинок не меняются.
 """
 import asyncio
 import os
@@ -8,20 +8,18 @@ import re
 import shutil
 import tempfile
 import time
-from io import BytesIO
 from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 from aiogram import types
 from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InputMediaPhoto
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from PIL import Image, ImageOps
 
 import config
 from opds_client import FlibustaOPDS
 from services.cache import CacheService
 from services.cover import unwrap_epub, add_cover_to_epub
-from services.cover_search import find_covers, clean_title, normalize_title, author_tokens
+from services.cover_search import find_covers, clean_title, normalize_title, author_tokens, to_jpeg_cover
 from utils.logger import logger
 
 MAX_PENDING = 15
@@ -29,9 +27,6 @@ MAX_EDITIONS = 5                        # сколько других издан
 
 UPLOAD_TTL = 600                        # сколько секунд бот ждёт загруженную картинку
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024     # Telegram не даёт боту скачивать файлы больше 20 МБ
-UPLOAD_CROP_TO_3_4 = True               # True: обрезать загруженную картинку по центру до 3:4 (Kindle)
-KINDLE_W = 1236
-KINDLE_H = 1648
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff')
 
 RETRY_STATUSES = (429, 500, 502, 503, 504)  # временные ошибки сервера, при которых загрузка повторяется
@@ -45,7 +40,7 @@ pending_uploads: Dict[int, Dict] = {}
 
 def _remember(user_id: int, data: Dict):
     """
-    Запоминает найденные обложки пользователя (прежние варианты этого пользователя удаляются).
+    Запоминает найденные обложки пользователя (прежние варианты удаляются).
     Если записей слишком много, самые старые удаляются.
     
     Args:
@@ -75,7 +70,7 @@ def _remember_upload(user_id: int, data: Dict):
 
 def build_epub_keyboard(book_id: str):
     """
-    Создает клавиатуру под загруженным EPUB: «Выбрать обложку» и «Загрузить обложку».
+    Клавиатура под загруженным EPUB: «Выбрать обложку» и «Загрузить обложку».
     
     Args:
         book_id: ID книги
@@ -92,7 +87,7 @@ def build_epub_keyboard(book_id: str):
 
 def build_choice_keyboard(book_id: str, count: int):
     """
-    Создает клавиатуру выбора обложки: кнопки с номерами вариантов и кнопка «Отмена».
+    Клавиатура выбора обложки: номера вариантов и кнопка «Отмена».
     
     Args:
         book_id: ID книги
@@ -111,7 +106,7 @@ def build_choice_keyboard(book_id: str, count: int):
 
 def build_upload_cancel_keyboard():
     """
-    Создает клавиатуру с кнопкой «Отмена» для режима ожидания загруженной картинки.
+    Клавиатура с кнопкой «Отмена» для режима ожидания загруженной картинки.
     
     Returns:
         InlineKeyboardMarkup: Разметка с одной кнопкой
@@ -123,7 +118,7 @@ def build_upload_cancel_keyboard():
 
 def safe_filename(title: str) -> str:
     """
-    Делает безопасное имя файла из названия книги.
+    Безопасное имя файла из названия книги.
     
     Args:
         title: Название книги
@@ -186,7 +181,7 @@ async def download_to_file(session: aiohttp.ClientSession, url: str, path: str) 
 
 async def get_book_meta(book_id: str, opds: FlibustaOPDS, cache_service: CacheService) -> Dict:
     """
-    Получает данные книги (название, авторы, обложка): сначала из кэша, затем через OPDS.
+    Данные книги (название, авторы, обложка): сначала из кэша, затем через OPDS.
     
     Args:
         book_id: ID книги
@@ -230,7 +225,7 @@ async def build_and_send_epub(
     
     Args:
         message: Сообщение, в чат которого отправляется результат
-        status: Статусное сообщение («Вставляю обложку…»), которое обновляется при ошибках
+        status: Статусное сообщение, которое обновляется при ошибках
         opds: Клиент OPDS (его HTTP сессия используется для скачивания)
         book_id: ID книги
         title: Название книги
@@ -290,12 +285,12 @@ async def build_and_send_epub(
 async def collect_catalog_sources(book_id: str, meta: Dict, title: str, authors: List[str],
                                   opds: FlibustaOPDS) -> List[Dict]:
     """
-    Собирает ссылки на обложки из каталога: обложку этой книги и обложки других изданий.
+    Ссылки на обложки из каталога: обложка этой книги и обложки других изданий.
     
     Алгоритм:
         1. Берёт обложку самой книги (та, что показана в сообщении с форматами)
-        2. Ищет в каталоге это же название и берёт обложки записей, у которых совпадает
-           название (без пометок в скобках) и пересекается фамилия автора
+        2. Ищет в каталоге это же название и берёт обложки записей с совпавшим названием
+           и пересекающейся фамилией автора
         3. Убирает повторяющиеся ссылки; других изданий не больше MAX_EDITIONS
     
     Args:
@@ -347,7 +342,7 @@ async def collect_catalog_sources(book_id: str, meta: Dict, title: str, authors:
 
 def _caption(number: int, cover: Dict) -> str:
     """
-    Формирует подпись к варианту обложки: номер и источник.
+    Подпись к варианту обложки: номер и источник.
     
     Args:
         number: Номер варианта (с 1)
@@ -362,7 +357,7 @@ def _caption(number: int, cover: Dict) -> str:
 
 async def send_covers(message: types.Message, covers: List[Dict]) -> Tuple[List[Dict], List[int]]:
     """
-    Отправляет найденные обложки пользователю альбомом с подписями «Вариант N — источник».
+    Отправляет найденные обложки альбомом с подписями «Вариант N — источник».
     
     Алгоритм:
         1. Пытается отправить все варианты одним альбомом
@@ -414,7 +409,7 @@ async def process_pickcover_callback(
         1. Отвечает на callback-запрос и извлекает ID книги
         2. Определяет название и автора книги
         3. Собирает обложки из каталога: этой книги и других изданий
-        4. Ищет обложки (сначала каталог, затем Open Library, Google Books и интернет), всего до 3
+        4. Ищет обложки (каталог, Open Library, Google Books, oz.by, при нехватке интернет)
         5. Отправляет их альбомом и показывает кнопки выбора
         6. Запоминает варианты в памяти до выбора пользователя
     
@@ -571,7 +566,7 @@ async def process_cancelcover_callback(callback: types.CallbackQuery):
 
 def _extract_image_file(message: types.Message) -> Optional[Tuple[str, Optional[int]]]:
     """
-    Достаёт из сообщения картинку: фото (берётся самый большой размер) или документ-изображение.
+    Картинка из сообщения: фото (самый большой размер) или документ-изображение.
     
     Args:
         message: Сообщение пользователя
@@ -591,64 +586,22 @@ def _extract_image_file(message: types.Message) -> Optional[Tuple[str, Optional[
     return None
 
 
-def prepare_uploaded_cover(data: bytes) -> Optional[Tuple[bytes, Tuple[int, int], Tuple[int, int]]]:
+def prepare_uploaded_cover(data: bytes) -> Optional[Tuple[bytes, Tuple[int, int]]]:
     """
-    Готовит загруженную картинку как обложку для EPUB.
-    
-    Алгоритм:
-        1. Открывает картинку и поворачивает её по EXIF
-        2. Прозрачность (PNG, GIF) заменяет белым фоном и переводит в RGB
-        3. Если включён UPLOAD_CROP_TO_3_4, обрезает по центру до пропорций 3:4
-        4. Уменьшает, если картинка больше 1236x1648 (увеличивать не нужно: читалка масштабирует сама)
-        5. Сохраняет как JPEG
+    Готовит загруженную картинку как обложку: JPEG в исходных пропорциях, без обрезки.
     
     Args:
         data: Байты файла, присланного пользователем
         
     Returns:
-        Optional[Tuple[bytes, Tuple[int, int], Tuple[int, int]]]:
-            (JPEG-байты, исходный размер, итоговый размер) или None, если файл не открылся как картинка
+        Optional[Tuple[bytes, Tuple[int, int]]]: (JPEG-байты, исходный размер) или None,
+        если файл не открылся как картинка
     """
-    try:
-        img = ImageOps.exif_transpose(Image.open(BytesIO(data)))
-        img.load()
-    except Exception as e:
-        logger.info(f"[COVER] загруженный файл не открылся как картинка: {e!r}")
+    result = to_jpeg_cover(data)
+    if not result:
         return None
-
-    original = img.size
-    try:
-        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
-            rgba = img.convert('RGBA')
-            background = Image.new('RGB', rgba.size, (255, 255, 255))
-            background.paste(rgba, mask=rgba.split()[-1])
-            img = background
-        else:
-            img = img.convert('RGB')
-
-        if UPLOAD_CROP_TO_3_4:
-            ratio = KINDLE_W / KINDLE_H
-            w, h = img.size
-            if w / h > ratio:
-                new_w = round(h * ratio)
-                left = (w - new_w) // 2
-                img = img.crop((left, 0, left + new_w, h))
-            else:
-                new_h = round(w / ratio)
-                top = (h - new_h) // 2
-                img = img.crop((0, top, w, top + new_h))
-
-        scale = min(KINDLE_W / img.width, KINDLE_H / img.height, 1.0)
-        if scale < 1.0:
-            img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
-                             Image.Resampling.LANCZOS)
-
-        out = BytesIO()
-        img.save(out, format='JPEG', quality=92, optimize=True)
-        return out.getvalue(), original, img.size
-    except Exception as e:
-        logger.warning(f"[COVER] не удалось обработать загруженную картинку: {e!r}")
-        return None
+    jpeg, w, h = result
+    return jpeg, (w, h)
 
 
 async def has_pending_upload(message: types.Message) -> bool:
@@ -676,11 +629,11 @@ async def has_pending_upload(message: types.Message) -> bool:
 
 async def process_uploadcover_callback(callback: types.CallbackQuery):
     """
-    Обработчик кнопки «Загрузить обложку»: просит прислать картинку и запоминает, для какой она книги.
+    Обработчик кнопки «Загрузить обложку»: просит прислать картинку и запоминает книгу.
     
     Алгоритм:
         1. Отвечает на callback-запрос и извлекает ID книги (uploadcover_<id>)
-        2. Если уже было ожидание, удаляет прежнее приглашение
+        2. Если было ожидание, удаляет прежнее приглашение
         3. Отправляет приглашение с кнопкой «Отмена»
         4. Запоминает ожидание на UPLOAD_TTL секунд
     
@@ -707,11 +660,10 @@ async def process_uploadcover_callback(callback: types.CallbackQuery):
         except Exception as e:
             logger.debug(f"Не удалось удалить прежнее приглашение: {e}")
 
-    crop_note = " Для Kindle она будет обрезана по центру до пропорций 3:4." if UPLOAD_CROP_TO_3_4 else ""
     prompt = await callback.message.answer(
         "📎 Пришлите картинку, которую нужно вставить как обложку.\n\n"
-        "💡 Лучше отправить её как файл (без сжатия), тогда качество не пострадает." + crop_note +
-        f"\n\nЖду {UPLOAD_TTL // 60} минут.",
+        "💡 Лучше отправить её как файл (без сжатия): так качество не пострадает.\n\n"
+        f"Жду {UPLOAD_TTL // 60} минут.",
         reply_markup=build_upload_cancel_keyboard()
     )
     _remember_upload(user_id, {'book_id': book_id, 'prompt_id': prompt.message_id, 'ts': time.time()})
@@ -728,9 +680,9 @@ async def process_upload_message(
     
     Алгоритм:
         1. Забирает ожидание пользователя (книга, приглашение)
-        2. Проверяет, что прислана картинка не больше 20 МБ, и скачивает её
-        3. Готовит обложку (обрезка до 3:4, JPEG)
-        4. Определяет название книги, вставляет обложку в EPUB и отправляет файл
+        2. Проверяет, что картинка не больше 20 МБ, и скачивает её
+        3. Готовит JPEG без изменения пропорций
+        4. Вставляет обложку в EPUB и отправляет файл
         5. При успехе удаляет приглашение; при ошибке оставляет ожидание, чтобы можно было
            прислать другую картинку
     
@@ -746,7 +698,6 @@ async def process_upload_message(
 
     book_id = entry['book_id']
     done = False
-    status: Optional[types.Message] = None
     try:
         found = _extract_image_file(message)
         if not found:
@@ -776,9 +727,9 @@ async def process_upload_message(
                 reply_markup=build_upload_cancel_keyboard()
             )
             return
-        jpeg, original, final = prepared
-        logger.info(f"[COVER] загружена своя обложка для книги {book_id}: {original[0]}x{original[1]} "
-                    f"-> {final[0]}x{final[1]}, {len(jpeg)} байт")
+        jpeg, original = prepared
+        logger.info(f"[COVER] загружена своя обложка для книги {book_id}: {original[0]}x{original[1]}, "
+                    f"{len(jpeg)} байт")
 
         meta = await get_book_meta(book_id, opds, cache_service)
         title = meta.get('title')
@@ -787,7 +738,8 @@ async def process_upload_message(
         authors = meta.get('authors') or []
 
         await status.edit_text("⏳ Вставляю обложку в EPUB...")
-        done = await build_and_send_epub(message, status, opds, book_id, title, authors, jpeg, 'jpg', "своя обложка")
+        done = await build_and_send_epub(message, status, opds, book_id, title, authors, jpeg, 'jpg',
+                                         "своя обложка")
 
         if done:
             try:
@@ -812,7 +764,7 @@ async def process_upload_message(
 
 async def process_cancelupload_callback(callback: types.CallbackQuery):
     """
-    Обработчик кнопки «Отмена» в режиме загрузки обложки: снимает ожидание и удаляет сообщение с кнопкой.
+    Обработчик кнопки «Отмена» в режиме загрузки обложки: снимает ожидание и удаляет сообщение.
     
     Args:
         callback: Объект callback-запроса от пользователя
