@@ -1,12 +1,16 @@
+import asyncio
 import re
 import xml.etree.ElementTree as ET
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from urllib.parse import urljoin
 
 import aiohttp
 
 import config
 from utils.logger import logger
+
+ATOM_NS = {'atom': 'http://www.w3.org/2005/Atom'}
+ATOM = '{http://www.w3.org/2005/Atom}'
 
 
 class FlibustaOPDS:
@@ -18,9 +22,11 @@ class FlibustaOPDS:
         Алгоритм:
             1. Устанавливает базовый URL для OPDS API
             2. Инициализирует переменную сессии как None
+            3. Создает семафор для ограничения числа параллельных запросов
         """
         self.base_url = config.FLIBUSTA_OPDS_BASE_URL
         self.session = None
+        self._sem = asyncio.Semaphore(4)
 
     async def _get_session(self):
         """
@@ -213,20 +219,314 @@ class FlibustaOPDS:
 
         return None
 
-    async def search_books(self, query: str, limit: int = config.MAX_SEARCH_RESULTS) -> List[Dict]:
+    # ------------------------------------------------------------------
+    # Поиск
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _query_variants(query: str) -> List[str]:
         """
-        Выполняет поиск книг через OPDS API Flibusta с поддержкой нескольких страниц.
+        Формирует варианты поискового запроса с разным регистром.
         
         Алгоритм:
-            1. Получает HTTP сессию
-            2. Выполняет GET запрос к OPDS API
-            3. Парсит XML ответ и фильтрует каталоги
-            4. Парсит каждую entry в данные книги, пропуская дубликаты
-            5. Если набрано меньше limit, запрашивает следующую страницу:
-               по ссылке rel="next", а если её нет, через параметр pageNumber
-            6. Останавливается, когда достигнут limit, страницы закончились
-               или новая страница не добавила книг
-            7. Возвращает список найденных книг
+            1. Нормализует пробелы и убирает кавычки по краям
+            2. Формирует варианты: как введено, нижний регистр, первая буква заглавная
+            3. Удаляет дубликаты, сохраняя порядок
+        
+        Args:
+            query: Исходный запрос пользователя
+            
+        Returns:
+            List[str]: Список уникальных вариантов запроса
+        """
+        q = ' '.join(query.split()).strip().strip('"«»\'')
+        variants = []
+        for v in (q, q.lower(), q.capitalize()):
+            if v and v not in variants:
+                variants.append(v)
+        return variants
+
+    async def _get_feed(self, url: str, params: Optional[Dict] = None):
+        """
+        Загружает OPDS-ленту и возвращает корневой XML элемент.
+        
+        Алгоритм:
+            1. Ждёт свободный слот семафора
+            2. Выполняет GET запрос
+            3. Проверяет статус и парсит XML
+            4. Возвращает корень или None при ошибке
+        
+        Args:
+            url: URL ленты
+            params: Параметры запроса (опционально)
+            
+        Returns:
+            Optional[Element]: Корневой элемент ленты или None
+        """
+        session = await self._get_session()
+        try:
+            async with self._sem:
+                async with session.get(url, params=params) as response:
+                    logger.info(f"[SEARCH v3] GET {response.url} -> {response.status}")
+                    if response.status != 200:
+                        return None
+                    content = await response.text()
+            return ET.fromstring(content)
+        except ET.ParseError as e:
+            logger.error(f"Ошибка парсинга XML ({url}): {e}", exc_info=True)
+            return None
+        except aiohttp.ClientError as e:
+            logger.error(f"Ошибка HTTP запроса ({url}): {e}", exc_info=True)
+            return None
+        except asyncio.TimeoutError:
+            logger.error(f"Таймаут запроса ({url})")
+            return None
+
+    @staticmethod
+    def _feed_entries(root) -> list:
+        """
+        Возвращает список entry из ленты.
+        
+        Args:
+            root: Корневой элемент ленты
+            
+        Returns:
+            list: Список XML элементов entry
+        """
+        return root.findall('.//atom:entry', ATOM_NS) or root.findall(f'.//{ATOM}entry')
+
+    @staticmethod
+    def _entry_links(entry) -> list:
+        """
+        Возвращает список ссылок внутри entry.
+        
+        Args:
+            entry: XML элемент entry
+            
+        Returns:
+            list: Список XML элементов link
+        """
+        return entry.findall('atom:link', ATOM_NS) or entry.findall(f'{ATOM}link')
+
+    @staticmethod
+    def _feed_next_href(root) -> Optional[str]:
+        """
+        Ищет ссылку на следующую страницу ленты (rel="next").
+        
+        Args:
+            root: Корневой элемент ленты
+            
+        Returns:
+            Optional[str]: href следующей страницы или None
+        """
+        for link in root.findall('atom:link', ATOM_NS) or root.findall(f'{ATOM}link'):
+            if link.get('rel') == 'next':
+                return link.get('href')
+        return None
+
+    def _books_from_feed(self, root, seen_ids: set, limit: int, current: int) -> List[Dict]:
+        """
+        Извлекает книги из ленты, пропуская каталоги и дубликаты.
+        
+        Алгоритм:
+            1. Перебирает entry ленты
+            2. Пропускает каталоги и записи без ссылки на скачивание
+            3. Парсит entry в данные книги
+            4. Пропускает книги, ID которых уже встречался
+            5. Останавливается, когда набрано limit (с учётом current)
+        
+        Args:
+            root: Корневой элемент ленты
+            seen_ids: Множество уже добавленных ID книг (изменяется)
+            limit: Максимальное число книг
+            current: Сколько книг уже набрано
+            
+        Returns:
+            List[Dict]: Новые книги из этой ленты
+        """
+        books: List[Dict] = []
+        for entry in self._feed_entries(root):
+            has_download_link = False
+            is_catalog = False
+
+            for link in self._entry_links(entry):
+                rel = link.get('rel', '')
+                link_type = link.get('type', '')
+
+                if rel.startswith('http://opds-spec.org/acquisition'):
+                    has_download_link = True
+
+                if ('catalog' in link_type.lower() and 'atom+xml' in link_type.lower()
+                        and 'acquisition' not in rel):
+                    is_catalog = True
+
+            if is_catalog or not has_download_link:
+                continue
+
+            book_data = self._parse_opds_entry(entry)
+            if not book_data:
+                continue
+
+            book_id = self._extract_book_id(book_data.get('id', ''))
+            if book_id:
+                if book_id in seen_ids:
+                    continue
+                seen_ids.add(book_id)
+                book_data['book_id'] = book_id
+
+            books.append(book_data)
+            if current + len(books) >= limit:
+                break
+        return books
+
+    async def _fetch_books(self, url: str, params: Optional[Dict], limit: int, max_pages: int = 5) -> List[Dict]:
+        """
+        Загружает книги из ленты с поддержкой нескольких страниц.
+        
+        Алгоритм:
+            1. Загружает ленту
+            2. Извлекает книги
+            3. Если набрано меньше limit, берёт следующую страницу:
+               по ссылке rel="next", а для поисковых запросов иначе через pageNumber
+            4. Останавливается при достижении limit, при отсутствии новых книг
+               или при достижении max_pages
+        
+        Args:
+            url: URL ленты
+            params: Параметры запроса (для поиска) или None (для каталогов)
+            limit: Максимальное число книг
+            max_pages: Максимальное число запросов
+            
+        Returns:
+            List[Dict]: Найденные книги
+        """
+        base_url = url
+        base_params = dict(params) if params else None
+        results: List[Dict] = []
+        seen_ids: set = set()
+        page = 0
+
+        for _ in range(max_pages):
+            root = await self._get_feed(url, params)
+            if root is None:
+                break
+
+            new_books = self._books_from_feed(root, seen_ids, limit, len(results))
+            results.extend(new_books)
+
+            if len(results) >= limit or not new_books:
+                break
+
+            next_href = self._feed_next_href(root)
+            if next_href:
+                url = urljoin(config.FLIBUSTA_BASE_URL, next_href)
+                params = None
+            elif base_params is not None:
+                page += 1
+                url = base_url
+                params = dict(base_params, pageNumber=page)
+            else:
+                break
+
+        return results
+
+    async def _search_authors(self, query: str) -> List[Tuple[str, str]]:
+        """
+        Ищет авторов по имени через OPDS (searchType=authors).
+        
+        Алгоритм:
+            1. Выполняет поиск авторов
+            2. Для каждой записи берёт ссылку на каталог автора
+            3. Возвращает список (имя автора, URL каталога)
+        
+        Args:
+            query: Вариант поискового запроса
+            
+        Returns:
+            List[Tuple[str, str]]: Найденные авторы
+        """
+        root = await self._get_feed(f"{self.base_url}/search", {'searchTerm': query, 'searchType': 'authors'})
+        if root is None:
+            return []
+
+        authors: List[Tuple[str, str]] = []
+        for entry in self._feed_entries(root):
+            title_elem = entry.find('atom:title', ATOM_NS)
+            if title_elem is None:
+                title_elem = entry.find(f'{ATOM}title')
+            name = title_elem.text if title_elem is not None and title_elem.text else '?'
+
+            catalog_href = None
+            for link in self._entry_links(entry):
+                rel = link.get('rel', '')
+                link_type = link.get('type', '').lower()
+                if rel.startswith('http://opds-spec.org/acquisition'):
+                    catalog_href = None
+                    break
+                if 'atom+xml' in link_type and rel != 'self' and link.get('href'):
+                    catalog_href = link.get('href')
+            if catalog_href:
+                authors.append((name, urljoin(config.FLIBUSTA_BASE_URL, catalog_href)))
+        logger.info(f"[SEARCH v3] авторы по запросу '{query}': {[a[0] for a in authors]}")
+        return authors
+
+    async def _fetch_author_books(self, author_url: str, limit: int) -> List[Dict]:
+        """
+        Загружает книги автора из его каталога.
+        
+        Алгоритм:
+            1. Загружает каталог автора
+            2. Если в нём сразу есть книги, забирает их (с пагинацией)
+            3. Иначе ищет подкаталог со всеми книгами:
+               приоритет у ссылок с '/alphabet', затем '/time', затем 'sequenceless'
+            4. Загружает книги из найденного подкаталога
+        
+        Args:
+            author_url: URL каталога автора
+            limit: Максимальное число книг
+            
+        Returns:
+            List[Dict]: Книги автора
+        """
+        root = await self._get_feed(author_url)
+        if root is None:
+            return []
+
+        if self._books_from_feed(root, set(), limit, 0):
+            return await self._fetch_books(author_url, None, limit)
+
+        sub_links: List[str] = []
+        for entry in self._feed_entries(root):
+            for link in self._entry_links(entry):
+                href = link.get('href', '')
+                if 'atom+xml' in link.get('type', '').lower() and href:
+                    sub_links.append(urljoin(config.FLIBUSTA_BASE_URL, href))
+        logger.info(f"[SEARCH v3] подкаталоги автора {author_url}: {sub_links}")
+
+        chosen = None
+        for marker in ('/alphabet', '/time', 'sequenceless'):
+            chosen = next((h for h in sub_links if marker in h), None)
+            if chosen:
+                break
+        if not chosen and sub_links:
+            chosen = sub_links[0]
+        if not chosen:
+            return []
+
+        return await self._fetch_books(chosen, None, limit)
+
+    async def search_books(self, query: str, limit: int = config.MAX_SEARCH_RESULTS) -> List[Dict]:
+        """
+        Выполняет поиск книг через OPDS API Flibusta по названию и по автору.
+        
+        Алгоритм:
+            1. Формирует варианты запроса с разным регистром
+            2. Параллельно ищет книги по названию (searchType=books) для каждого варианта
+            3. Параллельно ищет авторов (searchType=authors) для каждого варианта
+            4. Для первых 3 найденных авторов загружает их книги
+            5. Объединяет результаты без дубликатов: сначала книги авторов,
+               затем совпадения по названию
+            6. Возвращает не более limit книг
         
         Args:
             query: Поисковый запрос (название книги или автор)
@@ -235,109 +535,71 @@ class FlibustaOPDS:
         Returns:
             List[Dict]: Список словарей с данными найденных книг
         """
-        session = await self._get_session()
-        ns = {'atom': 'http://www.w3.org/2005/Atom'}
-        atom = '{http://www.w3.org/2005/Atom}'
-
+        variants = self._query_variants(query)
+        logger.info(f"[SEARCH v3] старт: запрос='{query}', варианты={variants}, limit={limit}")
         search_url = f"{self.base_url}/search"
-        url = search_url
-        params = {'searchTerm': query, 'searchType': 'books'}
-        page = 0
-        max_pages = 5  # защита от бесконечного цикла
-        results: List[Dict] = []
-        seen_ids = set()
-
-        logger.info(f"[SEARCH v2] старт: запрос='{query}', limit={limit}")
 
         try:
-            for request_no in range(1, max_pages + 1):
-                async with session.get(url, params=params) as response:
-                    logger.info(f"[SEARCH v2] запрос #{request_no}: {response.url} -> статус {response.status}")
-                    if response.status != 200:
-                        break
-                    content = await response.text()
+            title_tasks = [
+                self._fetch_books(search_url, {'searchTerm': v, 'searchType': 'books'}, limit)
+                for v in variants
+            ]
+            author_search_tasks = [self._search_authors(v) for v in variants]
 
-                try:
-                    root = ET.fromstring(content)
-                except ET.ParseError as e:
-                    logger.error(f"Ошибка парсинга XML для запроса '{query}': {e}", exc_info=True)
-                    break
+            title_lists, author_lists = await asyncio.gather(
+                asyncio.gather(*title_tasks, return_exceptions=True),
+                asyncio.gather(*author_search_tasks, return_exceptions=True),
+            )
 
-                entries = root.findall('.//atom:entry', ns) or root.findall(f'.//{atom}entry')
+            authors: List[Tuple[str, str]] = []
+            seen_urls = set()
+            for res in author_lists:
+                if isinstance(res, Exception):
+                    logger.error(f"Ошибка поиска авторов: {res}")
+                    continue
+                for name, href in res:
+                    if href not in seen_urls:
+                        seen_urls.add(href)
+                        authors.append((name, href))
+            authors = authors[:3]
 
-                feed_links = root.findall('atom:link', ns) or root.findall(f'{atom}link')
-                feed_rels = [(l.get('rel'), l.get('href')) for l in feed_links]
-                logger.info(f"[SEARCH v2] запрос #{request_no}: entries={len(entries)}, ссылки фида={feed_rels}")
+            author_book_lists = []
+            if authors:
+                author_book_lists = await asyncio.gather(
+                    *[self._fetch_author_books(href, limit) for _, href in authors],
+                    return_exceptions=True
+                )
 
-                if not entries:
-                    break
+            results: List[Dict] = []
+            seen_ids = set()
 
-                new_count = 0
-                for entry in entries:
-                    links = entry.findall('atom:link', ns) or entry.findall(f'{atom}link')
-                    has_download_link = False
-                    is_catalog = False
-
-                    for link in links:
-                        rel = link.get('rel', '')
-                        link_type = link.get('type', '')
-
-                        if rel.startswith('http://opds-spec.org/acquisition'):
-                            has_download_link = True
-
-                        if ('catalog' in link_type.lower() and 'atom+xml' in link_type.lower()
-                                and 'acquisition' not in rel):
-                            is_catalog = True
-
-                    if is_catalog or not has_download_link:
+            def add_books(books: List[Dict]):
+                for book in books:
+                    key = book.get('book_id') or book.get('id')
+                    if key in seen_ids:
                         continue
+                    seen_ids.add(key)
+                    results.append(book)
 
-                    book_data = self._parse_opds_entry(entry)
-                    if not book_data:
-                        continue
+            for res in author_book_lists:
+                if isinstance(res, Exception):
+                    logger.error(f"Ошибка загрузки книг автора: {res}")
+                    continue
+                add_books(res)
 
-                    book_id = self._extract_book_id(book_data.get('id', ''))
-                    if book_id:
-                        if book_id in seen_ids:
-                            continue
-                        seen_ids.add(book_id)
-                        book_data['book_id'] = book_id
+            for res in title_lists:
+                if isinstance(res, Exception):
+                    logger.error(f"Ошибка поиска по названию: {res}")
+                    continue
+                add_books(res)
 
-                    results.append(book_data)
-                    new_count += 1
+            logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}' "
+                        f"(авторов: {len(authors)})")
+            return results[:limit]
 
-                    if len(results) >= limit:
-                        break
-
-                logger.info(f"[SEARCH v2] запрос #{request_no}: новых книг={new_count}, всего={len(results)}")
-
-                if len(results) >= limit or new_count == 0:
-                    break
-
-                # Следующая страница: сначала rel="next", иначе pageNumber
-                next_href = None
-                for link in feed_links:
-                    if link.get('rel') == 'next':
-                        next_href = link.get('href')
-                        break
-
-                if next_href:
-                    url = urljoin(config.FLIBUSTA_BASE_URL, next_href)
-                    params = None  # URL уже содержит параметры запроса
-                else:
-                    page += 1
-                    url = search_url
-                    params = {'searchTerm': query, 'searchType': 'books', 'pageNumber': page}
-
-            logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}'")
-            return results
-
-        except aiohttp.ClientError as e:
-            logger.error(f"Ошибка HTTP запроса при поиске '{query}': {e}", exc_info=True)
-            return results
         except Exception as e:
             logger.error(f"Ошибка поиска для запроса '{query}': {e}", exc_info=True)
-            return results
+            return []
 
     async def get_book_info(self, book_id: str) -> Optional[Dict]:
         """
