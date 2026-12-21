@@ -1,6 +1,7 @@
 """
 Поиск обложек книги в интернете (метапоиск картинок через библиотеку ddgs).
-Каждая найденная картинка обрезается до пропорций 3:4 и сохраняется как JPEG 1236x1648 (Kindle Paperwhite).
+Картинка берётся, только если страница, с которой она взята, относится к этой книге.
+Каждая обложка обрезается до пропорций 3:4 и сохраняется как JPEG 1236x1648 (Kindle Paperwhite).
 """
 import asyncio
 import hashlib
@@ -24,6 +25,8 @@ MAX_DOWNLOAD_TRIES = 12         # максимум кандидатов, кот�
 BATCH = 6                       # сколько кандидатов качаем одновременно
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MIN_IMAGE_BYTES = 15 * 1024     # меньше — почти наверняка миниатюра или иконка
+MAX_KEYWORDS = 3                # сколько главных слов названия проверяем на странице-источнике
+MIN_KEYWORD_LEN = 3
 
 # Целевой размер: Kindle Paperwhite, пропорции 3:4
 TARGET_W = 1236
@@ -34,6 +37,11 @@ TARGET_RATIO = TARGET_W / TARGET_H  # 0.75
 # min_keep — какая доля картинки сохраняется при обрезке до 3:4 (меньше = больше потерь)
 STRICT = {'min_crop_w': 600, 'min_keep': 0.7}
 RELAXED = {'min_crop_w': 400, 'min_keep': 0.6}
+
+STOP_WORDS = {
+    'the', 'and', 'of', 'for', 'book', 'cover', 'обложка', 'книги', 'книга', 'для', 'что',
+    'как', 'или', 'the', 'из', 'при', 'над', 'под', 'про', 'без', 'под', 'это', 'все',
+}
 
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -53,6 +61,73 @@ def clean_title(title: str) -> str:
     return ' '.join(title.split())
 
 
+def _words(text: str) -> List[str]:
+    """
+    Разбивает текст на слова в нижнем регистре (ё заменяется на е).
+    
+    Args:
+        text: Произвольный текст
+        
+    Returns:
+        List[str]: Список слов
+    """
+    return re.findall(r'[a-zа-я0-9]+', (text or '').lower().replace('ё', 'е'))
+
+
+def title_keywords(title: str) -> List[str]:
+    """
+    Выбирает главные слова названия, по которым проверяется страница-источник картинки.
+    
+    Алгоритм:
+        1. Очищает название от пометок в скобках
+        2. Берёт слова длиной от MIN_KEYWORD_LEN, кроме стоп-слов
+        3. Убирает повторы и оставляет первые MAX_KEYWORDS слов
+    
+    Args:
+        title: Название книги
+        
+    Returns:
+        List[str]: Ключевые слова (может быть пустым)
+    """
+    keywords: List[str] = []
+    for word in _words(clean_title(title)):
+        if len(word) >= MIN_KEYWORD_LEN and word not in STOP_WORDS and word not in keywords:
+            keywords.append(word)
+    return keywords[:MAX_KEYWORDS]
+
+
+def is_relevant(item: Dict, keywords: List[str]) -> bool:
+    """
+    Проверяет, что страница-источник картинки относится к книге.
+    
+    Алгоритм:
+        1. Собирает слова из заголовка страницы, её адреса и источника
+        2. Для каждого ключевого слова ищет совпадение по основе слова (учитывает падежи)
+        3. Требует совпадения по всем словам, если их 1 или 2, и по 2 словам, если их больше
+    
+    Args:
+        item: Результат поиска ddgs (поля title, url, source)
+        keywords: Ключевые слова названия книги
+        
+    Returns:
+        bool: True, если картинка относится к книге
+    """
+    if not keywords:
+        return False
+    page_words = _words(f"{item.get('title', '')}{item.get('url', '')}{item.get('source', '')}")
+    if not page_words:
+        return False
+
+    matched = 0
+    for kw in keywords:
+        stem = kw[:max(4, len(kw) - 2)] if len(kw) >= 5 else kw
+        if any(w.startswith(stem) for w in page_words):
+            matched += 1
+
+    required = len(keywords) if len(keywords) <= 2 else 2
+    return matched >= required
+
+
 def build_queries(title: str, authors: List[str]) -> List[str]:
     """
     Формирует поисковые запросы для картинок.
@@ -66,7 +141,7 @@ def build_queries(title: str, authors: List[str]) -> List[str]:
     """
     t = clean_title(title)
     a = (authors[0] if authors else '').strip()
-    return [f"{t}{a} обложка книги".strip(), f"{t}{a} book cover".strip()]
+    return [f'"{t}" {a} обложка книги'.strip(), f'"{t}" {a} book cover'.strip()]
 
 
 def _search_sync(query: str, layout: Optional[str]) -> List[Dict]:
@@ -152,7 +227,7 @@ def _pick(items: List[Dict], rules: Dict, seen_urls: set) -> List[Dict]:
         4. Оставляет картинки с crop_w >= min_crop_w и keep >= min_keep
     
     Args:
-        items: Результаты поиска
+        items: Результаты поиска (уже прошедшие проверку по названию)
         rules: Требования (STRICT или RELAXED)
         seen_urls: Уже использованные URL (изменяется)
         
@@ -307,11 +382,12 @@ async def find_covers(title: str, authors: List[str], want: int = WANT) -> List[
     Находит до want обложек книги в интернете. Все обложки приведены к 3:4 (1236x1648).
     
     Алгоритм:
-        1. Формирует запросы (русский, затем английский)
-        2. Для каждого запроса ищет картинки и отбирает подходящие
-           (сначала строгие требования, затем смягчённые)
-        3. Скачивает кандидатов, обрезает до 3:4, убирает дубликаты
-        4. Останавливается, когда набрано want обложек или исчерпан лимит попыток
+        1. Выделяет ключевые слова названия; без них поиск не ведётся
+        2. Для каждого запроса (русский, затем английский) ищет картинки
+        3. Оставляет картинки, со страниц которых видно название книги
+        4. Отбирает по размеру (сначала строгие требования, затем смягчённые)
+        5. Скачивает кандидатов, обрезает до 3:4, убирает дубликаты
+        6. Останавливается, когда набрано want обложек или исчерпан лимит попыток
     
     Args:
         title: Название книги
@@ -319,10 +395,15 @@ async def find_covers(title: str, authors: List[str], want: int = WANT) -> List[
         want: Сколько обложек нужно
         
     Returns:
-        List[Dict]: Обложки {'data', 'ext', 'width', 'height'}
+        List[Dict]: Обложки {'data', 'ext', 'width', 'height'}; может быть меньше want
     """
     if DDGS is None:
         logger.error("[COVER] библиотека ddgs не установлена: добавьте ddgs в requirements.txt")
+        return []
+
+    keywords = title_keywords(title)
+    if not keywords:
+        logger.warning(f"[COVER] из названия '{title}' не получилось выделить ключевые слова")
         return []
 
     covers: List[Dict] = []
@@ -334,10 +415,12 @@ async def find_covers(title: str, authors: List[str], want: int = WANT) -> List[
     async with aiohttp.ClientSession(timeout=timeout, headers={'User-Agent': USER_AGENT}) as session:
         for query in build_queries(title, authors):
             items = await _search_both(query)
-            strict = _pick(items, STRICT, seen_urls)
-            relaxed = _pick(items, RELAXED, seen_urls)
+            relevant = [it for it in items if is_relevant(it, keywords)]
             logger.info(f"[COVER] запрос '{query}': найдено {len(items)}, "
-                        f"подходящих строго {len(strict)}, смягчённо {len(relaxed)}")
+                        f"со страницами про книгу {len(relevant)} (слова: {keywords})")
+
+            strict = _pick(relevant, STRICT, seen_urls)
+            relaxed = _pick(relevant, RELAXED, seen_urls)
 
             for group in (strict, relaxed):
                 group = group[:MAX_DOWNLOAD_TRIES - tried]
