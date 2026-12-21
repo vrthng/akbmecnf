@@ -6,22 +6,23 @@ import requests
 
 app = Flask(__name__)
 
+
 @app.route('/')
 def hello():
     return "I'm alive!"
+
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host='0.0.0.0', port=port)
 
+
 """
 Главный файл запуска Telegram бота для поиска и загрузки книг из Flibusta.
 """
 import asyncio
-
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
-
 import config
 from handlers import commands, callbacks, messages
 from opds_client import FlibustaOPDS
@@ -79,6 +80,12 @@ async def process_download_callback_handler(callback):
     await callbacks.process_download_callback(callback, opds, cache_service, download_service)
 
 
+@dp.callback_query(lambda c: c.data in ("mode_book", "mode_author"), WhitelistFilter())
+async def process_mode_callback_handler(callback):
+    logger.debug(f"Получен callback выбора режима от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await callbacks.process_mode_callback(callback, opds, cache_service)
+
+
 @dp.callback_query(lambda c: c.data == "back_to_search", WhitelistFilter())
 async def process_back_callback_handler(callback):
     logger.debug(f"Получен callback back_to_search от пользователя {callback.from_user.id}")
@@ -99,6 +106,7 @@ async def unauthorized_callback_handler(callback: types.CallbackQuery):
     """Обработчик для callback-запросов от пользователей, не входящих в белый список."""
     user_id = callback.from_user.id
     logger.warning(f"Попытка доступа от неавторизованного пользователя {user_id}")
+
     # Тихий ответ, чтобы не было ошибок в Telegram API
     try:
         await callback.answer()
@@ -142,6 +150,7 @@ async def main():
         await opds.close()
         logger.info("Бот остановлен")
 
+
 # ===== Keep-Alive =====
 def keep_alive():
     """Раз в 4 минуты пингует ВНЕШНИЙ URL, чтобы Render видел активность"""
@@ -153,13 +162,14 @@ def keep_alive():
             print("[Keep-Alive] Пинг отправлен на внешний URL")
         except Exception as e:
             print(f"[Keep-Alive] Ошибка: {e}")
-            
+
+
 if __name__ == "__main__":
     import time
 
     # 1. Запускаем Flask (порт для Render)
     threading.Thread(target=run_web, daemon=True).start()
-    
+
     # 2. Даем Flask 2 секунды, чтобы открыть порт
     time.sleep(2)
 
@@ -167,7 +177,8 @@ if __name__ == "__main__":
     def start_keep_alive():
         time.sleep(5)  # Ждем 5 секунд после запуска бота
         keep_alive()
-    
+
+
     threading.Thread(target=start_keep_alive, daemon=True).start()
 
     # 4. Запускаем самого бота (он теперь главный и единственный)
