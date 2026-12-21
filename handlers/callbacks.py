@@ -6,8 +6,12 @@ import json
 import os
 from aiogram import types
 from aiogram.types import FSInputFile
-from handlers.search import search_books, pending_queries, AUTHOR_PREFIX
-from keyboards.builders import build_book_formats_keyboard
+import config
+from handlers.search import (
+    search_books, search_authors_list, show_authors_page, show_author_books,
+    build_results_text, header_for_key, pending_queries, AUTHOR_PREFIX
+)
+from keyboards.builders import build_book_formats_keyboard, build_results_keyboard
 from opds_client import FlibustaOPDS
 from services.cache import CacheService
 from services.download import DownloadService
@@ -58,7 +62,7 @@ async def process_mode_callback(
         3. Достаёт запомненный запрос пользователя
         4. Если запрос не найден (например, бот перезапускался), просит отправить его заново
         5. Удаляет сообщение с кнопками выбора
-        6. Запускает поиск в выбранном режиме
+        6. Запускает поиск книг по названию или поиск авторов (список для выбора)
     
     Args:
         callback: Объект callback-запроса от пользователя
@@ -90,11 +94,81 @@ async def process_mode_callback(
     except Exception as e:
         logger.debug(f"Не удалось удалить сообщение выбора режима: {e}")
 
-    await search_books(
-        callback.message, query,
-        opds=opds, cache_service=cache_service,
-        mode=mode, user_id=user_id
-    )
+    if mode == "author":
+        await search_authors_list(callback.message, query, opds, user_id)
+    else:
+        await search_books(
+            callback.message, query,
+            opds=opds, cache_service=cache_service,
+            mode="book", user_id=user_id
+        )
+
+
+async def process_authpage_callback(callback: types.CallbackQuery):
+    """
+    Обработчик навигации по списку найденных авторов (кнопки ◀️ / ▶️).
+    
+    Алгоритм:
+        1. Отвечает на callback-запрос
+        2. Извлекает номер страницы из данных (authpage_<n>)
+        3. Показывает эту страницу списка авторов
+        4. Если список в памяти не найден, просит повторить поиск
+    
+    Args:
+        callback: Объект callback-запроса от пользователя
+    """
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Ошибка при ответе на callback: {e}")
+
+    try:
+        page = int(callback.data.split("_", 1)[1])
+    except (IndexError, ValueError):
+        logger.warning(f"Неверный формат callback данных: {callback.data}")
+        return
+
+    ok = await show_authors_page(callback.message, callback.from_user.id, page)
+    if not ok:
+        try:
+            await callback.message.edit_text(
+                "⚠️ Список авторов устарел. Отправьте имя автора заново."
+            )
+        except Exception as e:
+            logger.debug(f"Ошибка при обновлении сообщения: {e}")
+
+
+async def process_author_callback(
+        callback: types.CallbackQuery,
+        opds: FlibustaOPDS,
+        cache_service: CacheService
+):
+    """
+    Обработчик выбора автора из списка: загружает и показывает книги автора.
+    
+    Алгоритм:
+        1. Отвечает на callback-запрос
+        2. Извлекает ID автора из данных (author_<id>)
+        3. Загружает все книги автора и показывает их с пагинацией
+    
+    Args:
+        callback: Объект callback-запроса от пользователя
+        opds: Клиент OPDS для работы с Flibusta
+        cache_service: Сервис кэширования результатов
+    """
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Ошибка при ответе на callback: {e}")
+
+    parts = callback.data.split("_", 1)
+    if len(parts) < 2 or not parts[1].isdigit():
+        logger.warning(f"Неверный формат callback данных: {callback.data}")
+        return
+
+    author_id = parts[1]
+    logger.info(f"Выбран автор {author_id} пользователем {callback.from_user.id}")
+    await show_author_books(callback.message, author_id, callback.from_user.id, opds, cache_service)
 
 
 async def process_page_callback(
@@ -108,11 +182,11 @@ async def process_page_callback(
     Алгоритм:
         1. Отвечает на callback-запрос
         2. Извлекает user_id, ключ запроса и номер страницы из данных
-           (ключ с префиксом AUTHOR_PREFIX означает поиск по автору)
+           (ключ с префиксом AUTHOR_PREFIX означает книги автора)
         3. Получает закэшированные результаты поиска
-        4. Если результаты есть, формирует текст и клавиатуру для нужной страницы
+        4. Если результаты есть, формирует текст (с заголовком автора) и клавиатуру нужной страницы
         5. Обновляет сообщение с новыми результатами
-        6. Если результатов нет, выполняет новый поиск в том же режиме
+        6. Если результатов нет, выполняет новый поиск (для автора — повторно загружает его книги)
     
     Args:
         callback: Объект callback-запроса от пользователя
@@ -137,18 +211,16 @@ async def process_page_callback(
 
             results = cache_service.get_search_results(user_id, query)
             if results:
-                logger.debug(f"Найдены закэшированные результаты для пользователя {user_id}, ключ '{query}'")
-                import config
-                from keyboards.builders import build_results_keyboard
-                from handlers.search import build_results_text
-
                 results_per_page = config.RESULTS_PER_PAGE
                 total_pages = (len(results) + results_per_page - 1) // results_per_page
                 current_page = min(page, total_pages - 1)
                 start_idx = current_page * results_per_page
                 end_idx = min(start_idx + results_per_page, len(results))
 
-                text = build_results_text(results, current_page, total_pages, start_idx, end_idx, opds)
+                text = build_results_text(
+                    results, current_page, total_pages, start_idx, end_idx, opds,
+                    header=header_for_key(query)
+                )
                 keyboard = build_results_keyboard(
                     results, current_page, total_pages, start_idx, end_idx,
                     user_id, query, opds, cache_service.books_info_cache
@@ -161,20 +233,19 @@ async def process_page_callback(
                 )
             else:
                 logger.info(f"Кэш пуст для пользователя {user_id}, ключ '{query}', выполняется новый поиск")
-                await callback.message.edit_text("⏳ Обновляю результаты поиска...")
 
                 if query.startswith(AUTHOR_PREFIX):
-                    mode = "author"
-                    real_query = query[len(AUTHOR_PREFIX):]
+                    author_id = query[len(AUTHOR_PREFIX):]
+                    await show_author_books(
+                        callback.message, author_id, user_id, opds, cache_service, page=0
+                    )
                 else:
-                    mode = "book"
-                    real_query = query
-
-                await search_books(
-                    callback.message, real_query, page=0,
-                    opds=opds, cache_service=cache_service,
-                    mode=mode, user_id=user_id
-                )
+                    await callback.message.edit_text("⏳ Обновляю результаты поиска...")
+                    await search_books(
+                        callback.message, query, page=0,
+                        opds=opds, cache_service=cache_service,
+                        mode="book", user_id=user_id
+                    )
 
 
 async def process_book_callback(
