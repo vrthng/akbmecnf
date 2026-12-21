@@ -2,14 +2,15 @@
 Поиск обложек книги.
 
 Источники по порядку:
-1. Каталог: обложка этой книги и обложки других изданий (передаёт вызывающий код).
-2. Open Library, Google Books: записи, название которых совпадает с книгой.
+1. Каталог: обложка этой книги и других изданий (передаёт вызывающий код).
+2. Open Library и Google Books: записи, название которых совпадает с книгой.
 3. oz.by: страницы товаров из поиска и их og:image. Если сайт отдаёт страницу проверки
-   (Verification), источник отключается на время этого поиска.
+   (Verification), источник пропускается.
 4. Поиск картинок в интернете (ddgs): только если обложек набралось меньше WEB_SKIP_AT_LEAST,
-   и только со страниц, явно относящихся к книге.
+   и только со страниц, относящихся к книге.
 
-Все обложки приводятся к 3:4 (1236x1648, Kindle Paperwhite). Одинаковые по виду картинки показываются один раз.
+Пропорции и формат картинок не меняются. Картинка сохраняется в JPEG; только слишком большие
+(длинная сторона больше MAX_SIDE) уменьшаются.
 """
 import asyncio
 import hashlib
@@ -28,32 +29,25 @@ try:
 except ImportError:
     DDGS = None
 
-VERSION = "v9"
+VERSION = "v11"
 
 WANT = 3                        # сколько обложек показывать пользователю
-WEB_SKIP_AT_LEAST = 2           # если из каталога и магазинов набралось столько, интернет-поиск картинок пропускается
+WEB_SKIP_AT_LEAST = 2           # если из каталога и магазинов набралось столько, интернет-поиск пропускается
 SEARCH_RESULTS = 40             # сколько картинок запрашивать у поисковика за один запрос
 MAX_DOWNLOAD_TRIES = 15         # максимум картинок из интернет-поиска, которые пробуем скачать
 BATCH = 5                       # сколько картинок качаем одновременно
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_PAGE_BYTES = 400 * 1024     # сколько читать из страницы товара, чтобы найти og:image
 MAX_SHOP_PAGES = 4              # сколько страниц товаров открывать
+MAX_SIDE = 2400                 # больше по длинной стороне — уменьшаем (размер файла, не формат)
 MIN_KEYWORD_LEN = 3
 MAX_KEYWORDS = 4
 HASH_DISTANCE = 25              # из 256 бит: меньше или равно — картинки считаются одинаковыми
-
-TARGET_W = 1236
-TARGET_H = 1648
-TARGET_RATIO = TARGET_W / TARGET_H  # 0.75
 
 # Требования к исходной картинке: (минимум байт, минимальная ширина, минимальная высота)
 LIMITS_LOCAL = (3 * 1024, 120, 160)     # каталог Flibusta: допускаем мелкие обложки
 LIMITS_CATALOG = (5 * 1024, 250, 375)   # Open Library, Google Books, магазин
 LIMITS_WEB = (15 * 1024, 300, 450)      # интернет-поиск: только крупные картинки
-
-# min_crop_w — минимальная ширина области, которую берём из картинки; min_keep — доля сохраняемой картинки
-STRICT = {'min_crop_w': 600, 'min_keep': 0.7}
-RELAXED = {'min_crop_w': 400, 'min_keep': 0.55}
 
 TRUSTED_DOMAINS = (
     'oz.by', 'ozon.ru', 'litres.ru', 'labirint.ru', 'chitai-gorod.ru', 'book24.ru', 'bookmate.com',
@@ -148,7 +142,7 @@ def relevance(item: Dict, keywords: List[str], a_tokens: List[str]) -> int:
     """
     Оценка картинки из интернет-поиска. 0 — не использовать.
     Без главного слова названия картинка отбрасывается. Со всеми словами названия и автором
-    или на книжном сайте — 10+. На книжном сайте с главным словом — 5.
+    или на книжном сайте — 10 и выше. На книжном сайте с главным словом — 5.
     """
     if not keywords:
         return 0
@@ -277,7 +271,7 @@ def _text_sync(query: str) -> List[Dict]:
 async def _og_image(session: aiohttp.ClientSession, page_url: str):
     """
     og:image страницы товара.
-    Возвращает URL картинки, None (нет картинки) или BLOCKED (сайт отдал страницу проверки).
+    Возвращает URL картинки, None (картинки нет) или BLOCKED (сайт отдал страницу проверки).
     """
     try:
         async with session.get(page_url, allow_redirects=True) as resp:
@@ -357,7 +351,7 @@ def _search_sync(query: str, layout: Optional[str]) -> List[Dict]:
 
 
 async def _search(query: str, layout: Optional[str]) -> List[Dict]:
-    """Асинхронная обёртка над поиском картинок; при ошибке — пустой список."""
+    """Асинхронная обёртка над поиском картинок; при ошибке возвращает пустой список."""
     try:
         return await asyncio.wait_for(asyncio.to_thread(_search_sync, query, layout), timeout=40)
     except Exception as e:
@@ -366,7 +360,7 @@ async def _search(query: str, layout: Optional[str]) -> List[Dict]:
 
 
 async def _search_both(query: str) -> List[Dict]:
-    """Вертикальные и обычные результаты, без дубликатов по URL; вертикальные первыми."""
+    """Вертикальные и обычные результаты без дубликатов по URL; вертикальные первыми."""
     tall, any_layout = await asyncio.gather(_search(query, 'Tall'), _search(query, None))
     merged, seen = [], set()
     for item in tall + any_layout:
@@ -385,24 +379,18 @@ def _to_int(value) -> int:
         return 0
 
 
-def _pick(items: List[Dict], rules: Dict, seen_urls: set) -> List[Dict]:
-    """Картинки, которые можно обрезать до 3:4 без большой потери, в порядке выдачи."""
-    picked = []
+def _prefilter_by_size(items: List[Dict], min_w: int, min_h: int) -> List[Dict]:
+    """
+    Отбрасывает результаты, у которых поисковик сообщил размер меньше минимального.
+    Результаты без размера остаются: их размер проверится после скачивания.
+    """
+    kept = []
     for item in items:
-        url = item.get('image')
-        if not url or url in seen_urls:
-            continue
         w, h = _to_int(item.get('width')), _to_int(item.get('height'))
-        if not w or not h:
+        if w and h and (w < min_w or h < min_h):
             continue
-        aspect = w / h
-        keep = min(aspect, TARGET_RATIO) / max(aspect, TARGET_RATIO)
-        crop_w = min(w, h * TARGET_RATIO)
-        if crop_w < rules['min_crop_w'] or keep < rules['min_keep']:
-            continue
-        seen_urls.add(url)
-        picked.append(item)
-    return picked
+        kept.append(item)
+    return kept
 
 
 def _sniff(data: bytes) -> Optional[str]:
@@ -416,10 +404,28 @@ def _sniff(data: bytes) -> Optional[str]:
     return None
 
 
-def _to_cover_jpeg(data: bytes, min_w: int, min_h: int) -> Optional[bytes]:
-    """Обрезка по центру до 3:4, масштаб до 1236x1648, JPEG."""
+def to_jpeg_cover(data: bytes, min_w: int = 1, min_h: int = 1) -> Optional[Tuple[bytes, int, int]]:
+    """
+    Превращает картинку в JPEG для обложки без изменения пропорций.
+
+    Алгоритм:
+        1. Открывает картинку и поворачивает по EXIF (телефонные фото)
+        2. Отбрасывает картинки меньше min_w x min_h
+        3. Прозрачность заменяет белым фоном, всё переводит в RGB
+        4. Если длинная сторона больше MAX_SIDE, уменьшает пропорционально
+        5. Сохраняет JPEG
+
+    Args:
+        data: Байты картинки
+        min_w: Минимальная ширина исходной картинки
+        min_h: Минимальная высота исходной картинки
+
+    Returns:
+        Optional[Tuple[bytes, int, int]]: (JPEG-байты, исходная ширина, исходная высота) или None
+    """
     try:
-        img = ImageOps.exif_transpose(Image.open(BytesIO(data))).convert('RGB')
+        img = ImageOps.exif_transpose(Image.open(BytesIO(data)))
+        img.load()
     except Exception as e:
         logger.debug(f"[COVER] не удалось открыть картинку: {e!r}")
         return None
@@ -429,19 +435,22 @@ def _to_cover_jpeg(data: bytes, min_w: int, min_h: int) -> Optional[bytes]:
         logger.info(f"[COVER] отброшена мелкая картинка {w}x{h} (нужно от {min_w}x{min_h})")
         return None
 
-    if w / h > TARGET_RATIO:
-        new_w = round(h * TARGET_RATIO)
-        left = (w - new_w) // 2
-        img = img.crop((left, 0, left + new_w, h))
+    if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+        rgba = img.convert('RGBA')
+        background = Image.new('RGB', rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[-1])
+        img = background
     else:
-        new_h = round(w / TARGET_RATIO)
-        top = (h - new_h) // 2
-        img = img.crop((0, top, w, top + new_h))
+        img = img.convert('RGB')
 
-    img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+    scale = min(1.0, MAX_SIDE / max(img.size))
+    if scale < 1.0:
+        img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                         Image.Resampling.LANCZOS)
+
     out = BytesIO()
-    img.save(out, format='JPEG', quality=90, optimize=True)
-    return out.getvalue()
+    img.save(out, format='JPEG', quality=92, optimize=True)
+    return out.getvalue(), w, h
 
 
 def _ahash(jpeg: bytes) -> Optional[int]:
@@ -459,8 +468,8 @@ def _ahash(jpeg: bytes) -> Optional[int]:
 
 
 async def _download(session: aiohttp.ClientSession, url: str, limits: Tuple[int, int, int],
-                    verbose: bool = False) -> Optional[Tuple[bytes, str]]:
-    """Скачивает картинку и приводит её к обложке 3:4."""
+                    verbose: bool = False) -> Optional[Tuple[bytes, int, int]]:
+    """Скачивает картинку, проверяет размер и формат, приводит к JPEG."""
     min_bytes, min_w, min_h = limits
     try:
         async with session.get(url, allow_redirects=True) as resp:
@@ -489,12 +498,11 @@ async def _download(session: aiohttp.ClientSession, url: str, limits: Tuple[int,
             logger.info(f"[COVER] {url}: слишком мал или не картинка ({len(data)} байт)")
         return None
 
-    jpeg = await asyncio.to_thread(_to_cover_jpeg, data, min_w, min_h)
-    return (jpeg, 'jpg') if jpeg else None
+    return await asyncio.to_thread(to_jpeg_cover, data, min_w, min_h)
 
 
 async def _download_first(session: aiohttp.ClientSession, item: Dict, limits: Tuple[int, int, int],
-                          verbose: bool) -> Optional[Tuple[bytes, str]]:
+                          verbose: bool) -> Optional[Tuple[bytes, int, int]]:
     """Основная ссылка кандидата, а если не сработала — запасные (alt)."""
     for url in [item['image']] + list(item.get('alt') or []):
         res = await _download(session, url, limits, verbose=verbose)
@@ -513,18 +521,18 @@ async def _collect(items: List[Dict], covers: List[Dict], seen_hashes: set, seen
         for item, res in zip(batch, results):
             if not res:
                 continue
-            data, ext = res
-            digest = hashlib.sha1(data).hexdigest()
+            jpeg, w, h = res
+            digest = hashlib.sha1(jpeg).hexdigest()
             if digest in seen_hashes:
                 continue
-            ahash = await asyncio.to_thread(_ahash, data)
+            ahash = await asyncio.to_thread(_ahash, jpeg)
             if ahash is not None and any(bin(ahash ^ k).count('1') <= HASH_DISTANCE for k in seen_ahashes):
                 logger.info(f"[COVER] пропущен визуальный дубликат ({item.get('label', '')})")
                 continue
             seen_hashes.add(digest)
             if ahash is not None:
                 seen_ahashes.append(ahash)
-            covers.append({'data': data, 'ext': ext, 'width': TARGET_W, 'height': TARGET_H,
+            covers.append({'data': jpeg, 'ext': 'jpg', 'width': w, 'height': h,
                            'label': item.get('label', '')})
             if len(covers) >= want:
                 return
@@ -534,7 +542,7 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
                       local_sources: Optional[List[Dict]] = None) -> List[Dict]:
     """
     Находит до want обложек книги в порядке: каталог, Open Library, Google Books, oz.by,
-    и только если мало, интернет-поиск картинок. Все обложки приводятся к 3:4.
+    и только если мало, интернет-поиск картинок. Пропорции картинок не меняются.
     """
     keywords = title_keywords(title)
     a_tokens = author_tokens(authors)
@@ -587,7 +595,7 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
         for query in build_queries(title, authors):
             items = await _search_both(query)
             for sample in items[:5]:
-                logger.info(f"[COVER]   пример: {(sample.get('title') or '')[:70]!r} | "
+                logger.info(f"[COVER] пример: {(sample.get('title') or '')[:70]!r} | "
                             f"{urlparse(sample.get('url') or '').netloc} | "
                             f"{sample.get('width')}x{sample.get('height')}")
 
@@ -604,18 +612,17 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
             logger.info(f"[COVER] запрос {query!r}: найдено {len(items)}, по релевантности {len(relevant)} "
                         f"(слова: {keywords}, автор: {a_tokens})")
 
-            strict = _pick(relevant, STRICT, seen_urls)
-            relaxed = _pick(relevant, RELAXED, seen_urls)
-            for group in (strict, relaxed):
-                group = group[:MAX_DOWNLOAD_TRIES - tried]
-                if not group:
-                    continue
-                tried += len(group)
+            candidates = [it for it in _prefilter_by_size(relevant, LIMITS_WEB[1], LIMITS_WEB[2])
+                          if it.get('image') not in seen_urls]
+            group = candidates[:MAX_DOWNLOAD_TRIES - tried]
+            for it in group:
+                seen_urls.add(it['image'])
+            tried += len(group)
+            if group:
                 await _collect(group, covers, seen_hashes, seen_ahashes, session, want, LIMITS_WEB)
-                if len(covers) >= want:
-                    logger.info(f"[COVER] готово: {len(covers)} обложек")
-                    return covers
-
+            if len(covers) >= want:
+                logger.info(f"[COVER] готово: {len(covers)} обложек")
+                return covers
             if tried >= MAX_DOWNLOAD_TRIES:
                 break
 
@@ -623,4 +630,4 @@ async def find_covers(title: str, authors: List[str], want: int = WANT,
     return covers
 
 
-logger.info(f"[COVER] cover_search {VERSION} загружен")
+logger.info(f"[COVER] cover_search {VERSION} загружен (без требований к формату)")
