@@ -12,6 +12,8 @@ from utils.logger import logger
 ATOM_NS = {'atom': 'http://www.w3.org/2005/Atom'}
 ATOM = '{http://www.w3.org/2005/Atom}'
 
+MAX_AUTHORS = 2  # сколько авторов с совпавшим именем загружать
+
 
 class FlibustaOPDS:
 
@@ -22,11 +24,9 @@ class FlibustaOPDS:
         Алгоритм:
             1. Устанавливает базовый URL для OPDS API
             2. Инициализирует переменную сессии как None
-            3. Создает семафор для ограничения числа параллельных запросов
         """
         self.base_url = config.FLIBUSTA_OPDS_BASE_URL
         self.session = None
-        self._sem = asyncio.Semaphore(4)
 
     async def _get_session(self):
         """
@@ -224,37 +224,27 @@ class FlibustaOPDS:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _query_variants(query: str) -> List[str]:
+    def _normalize_query(query: str) -> str:
         """
-        Формирует варианты поискового запроса с разным регистром.
-        
-        Алгоритм:
-            1. Нормализует пробелы и убирает кавычки по краям
-            2. Формирует варианты: как введено, нижний регистр, первая буква заглавная
-            3. Удаляет дубликаты, сохраняя порядок
+        Нормализует поисковый запрос: убирает лишние пробелы и кавычки по краям
+        и приводит всё к нижнему регистру.
         
         Args:
             query: Исходный запрос пользователя
             
         Returns:
-            List[str]: Список уникальных вариантов запроса
+            str: Нормализованный запрос в нижнем регистре
         """
-        q = ' '.join(query.split()).strip().strip('"«»\'')
-        variants = []
-        for v in (q, q.lower(), q.capitalize()):
-            if v and v not in variants:
-                variants.append(v)
-        return variants
+        return ' '.join(query.split()).strip().strip('"«»\'').lower()
 
     async def _get_feed(self, url: str, params: Optional[Dict] = None):
         """
         Загружает OPDS-ленту и возвращает корневой XML элемент.
         
         Алгоритм:
-            1. Ждёт свободный слот семафора
-            2. Выполняет GET запрос
-            3. Проверяет статус и парсит XML
-            4. Возвращает корень или None при ошибке
+            1. Выполняет GET запрос
+            2. Проверяет статус и парсит XML
+            3. Возвращает корень или None при ошибке
         
         Args:
             url: URL ленты
@@ -265,12 +255,11 @@ class FlibustaOPDS:
         """
         session = await self._get_session()
         try:
-            async with self._sem:
-                async with session.get(url, params=params) as response:
-                    logger.info(f"[SEARCH v3] GET {response.url} -> {response.status}")
-                    if response.status != 200:
-                        return None
-                    content = await response.text()
+            async with session.get(url, params=params) as response:
+                logger.info(f"[SEARCH v4] GET {response.url} -> {response.status}")
+                if response.status != 200:
+                    return None
+                content = await response.text()
             return ET.fromstring(content)
         except ET.ParseError as e:
             logger.error(f"Ошибка парсинга XML ({url}): {e}", exc_info=True)
@@ -379,7 +368,7 @@ class FlibustaOPDS:
                 break
         return books
 
-    async def _fetch_books(self, url: str, params: Optional[Dict], limit: int, max_pages: int = 5) -> List[Dict]:
+    async def _fetch_books(self, url: str, params: Optional[Dict], limit: int, max_pages: int = 3) -> List[Dict]:
         """
         Загружает книги из ленты с поддержкой нескольких страниц.
         
@@ -432,15 +421,17 @@ class FlibustaOPDS:
 
     async def _search_authors(self, query: str) -> List[Tuple[str, str]]:
         """
-        Ищет авторов по имени через OPDS (searchType=authors).
+        Ищет авторов по имени через OPDS (searchType=authors) и оставляет
+        только тех, в чьём имени встречаются все слова запроса.
         
         Алгоритм:
             1. Выполняет поиск авторов
             2. Для каждой записи берёт ссылку на каталог автора
-            3. Возвращает список (имя автора, URL каталога)
+            3. Оставляет авторов, у которых все слова запроса есть в имени
+            4. Возвращает не более MAX_AUTHORS пар (имя автора, URL каталога)
         
         Args:
-            query: Вариант поискового запроса
+            query: Нормализованный (нижний регистр) запрос
             
         Returns:
             List[Tuple[str, str]]: Найденные авторы
@@ -449,12 +440,16 @@ class FlibustaOPDS:
         if root is None:
             return []
 
+        words = query.split()
         authors: List[Tuple[str, str]] = []
         for entry in self._feed_entries(root):
             title_elem = entry.find('atom:title', ATOM_NS)
             if title_elem is None:
                 title_elem = entry.find(f'{ATOM}title')
-            name = title_elem.text if title_elem is not None and title_elem.text else '?'
+            name = title_elem.text if title_elem is not None and title_elem.text else ''
+
+            if not name or not all(w in name.lower() for w in words):
+                continue
 
             catalog_href = None
             for link in self._entry_links(entry):
@@ -467,7 +462,10 @@ class FlibustaOPDS:
                     catalog_href = link.get('href')
             if catalog_href:
                 authors.append((name, urljoin(config.FLIBUSTA_BASE_URL, catalog_href)))
-        logger.info(f"[SEARCH v3] авторы по запросу '{query}': {[a[0] for a in authors]}")
+            if len(authors) >= MAX_AUTHORS:
+                break
+
+        logger.info(f"[SEARCH v4] авторы с совпавшим именем по запросу '{query}': {[a[0] for a in authors]}")
         return authors
 
     async def _fetch_author_books(self, author_url: str, limit: int) -> List[Dict]:
@@ -501,7 +499,7 @@ class FlibustaOPDS:
                 href = link.get('href', '')
                 if 'atom+xml' in link.get('type', '').lower() and href:
                     sub_links.append(urljoin(config.FLIBUSTA_BASE_URL, href))
-        logger.info(f"[SEARCH v3] подкаталоги автора {author_url}: {sub_links}")
+        logger.info(f"[SEARCH v4] подкаталоги автора {author_url}: {sub_links}")
 
         chosen = None
         for marker in ('/alphabet', '/time', 'sequenceless'):
@@ -520,13 +518,13 @@ class FlibustaOPDS:
         Выполняет поиск книг через OPDS API Flibusta по названию и по автору.
         
         Алгоритм:
-            1. Формирует варианты запроса с разным регистром
-            2. Параллельно ищет книги по названию (searchType=books) для каждого варианта
-            3. Параллельно ищет авторов (searchType=authors) для каждого варианта
-            4. Для первых 3 найденных авторов загружает их книги
-            5. Объединяет результаты без дубликатов: сначала книги авторов,
-               затем совпадения по названию
-            6. Возвращает не более limit книг
+            1. Приводит запрос к нижнему регистру
+            2. Параллельно запускает поиск книг по названию и поиск авторов
+            3. Если имя автора содержит все слова запроса, загружает книги
+               этого автора (не более MAX_AUTHORS авторов)
+            4. Объединяет результаты без дубликатов: сначала книги авторов
+               с совпавшим именем, затем совпадения по названию
+            5. Возвращает не более limit книг
         
         Args:
             query: Поисковый запрос (название книги или автор)
@@ -535,38 +533,27 @@ class FlibustaOPDS:
         Returns:
             List[Dict]: Список словарей с данными найденных книг
         """
-        variants = self._query_variants(query)
-        logger.info(f"[SEARCH v3] старт: запрос='{query}', варианты={variants}, limit={limit}")
-        search_url = f"{self.base_url}/search"
+        q = self._normalize_query(query)
+        logger.info(f"[SEARCH v4] старт: запрос='{query}' -> '{q}', limit={limit}")
 
         try:
-            title_tasks = [
-                self._fetch_books(search_url, {'searchTerm': v, 'searchType': 'books'}, limit)
-                for v in variants
-            ]
-            author_search_tasks = [self._search_authors(v) for v in variants]
-
-            title_lists, author_lists = await asyncio.gather(
-                asyncio.gather(*title_tasks, return_exceptions=True),
-                asyncio.gather(*author_search_tasks, return_exceptions=True),
+            titles_res, authors_res = await asyncio.gather(
+                self._fetch_books(f"{self.base_url}/search", {'searchTerm': q, 'searchType': 'books'}, limit),
+                self._search_authors(q),
+                return_exceptions=True
             )
 
-            authors: List[Tuple[str, str]] = []
-            seen_urls = set()
-            for res in author_lists:
-                if isinstance(res, Exception):
-                    logger.error(f"Ошибка поиска авторов: {res}")
-                    continue
-                for name, href in res:
-                    if href not in seen_urls:
-                        seen_urls.add(href)
-                        authors.append((name, href))
-            authors = authors[:3]
+            if isinstance(titles_res, Exception):
+                logger.error(f"Ошибка поиска по названию: {titles_res}")
+                titles_res = []
+            if isinstance(authors_res, Exception):
+                logger.error(f"Ошибка поиска авторов: {authors_res}")
+                authors_res = []
 
             author_book_lists = []
-            if authors:
+            if authors_res:
                 author_book_lists = await asyncio.gather(
-                    *[self._fetch_author_books(href, limit) for _, href in authors],
+                    *[self._fetch_author_books(href, limit) for _, href in authors_res],
                     return_exceptions=True
                 )
 
@@ -587,14 +574,10 @@ class FlibustaOPDS:
                     continue
                 add_books(res)
 
-            for res in title_lists:
-                if isinstance(res, Exception):
-                    logger.error(f"Ошибка поиска по названию: {res}")
-                    continue
-                add_books(res)
+            add_books(titles_res)
 
             logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}' "
-                        f"(авторов: {len(authors)})")
+                        f"(по названию: {len(titles_res)}, авторов: {len(authors_res)})")
             return results[:limit]
 
         except Exception as e:
