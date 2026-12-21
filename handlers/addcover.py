@@ -1,5 +1,5 @@
 """
-Выбор и добавление обложки в EPUB: поиск вариантов обложек в интернете,
+Выбор и добавление обложки в EPUB: поиск вариантов обложек (каталог, другие издания, интернет),
 выбор пользователем и вставка выбранной обложки в файл.
 """
 import asyncio
@@ -18,10 +18,11 @@ import config
 from opds_client import FlibustaOPDS
 from services.cache import CacheService
 from services.cover import unwrap_epub, add_cover_to_epub
-from services.cover_search import find_covers
+from services.cover_search import find_covers, clean_title, normalize_title, author_tokens
 from utils.logger import logger
 
 MAX_PENDING = 15
+MAX_EDITIONS = 5   # сколько других изданий проверять
 
 # Найденные варианты обложек в памяти: user_id -> {'book_id', 'covers', 'msg_ids', 'status_id', 'title', 'authors'}
 pending_covers: Dict[int, Dict] = {}
@@ -129,7 +130,7 @@ async def download_to_file(session: aiohttp.ClientSession, url: str, path: str) 
 
 async def get_book_meta(book_id: str, opds: FlibustaOPDS, cache_service: CacheService) -> Dict:
     """
-    Получает название и авторов книги: сначала из кэша, затем через OPDS.
+    Получает данные книги (название, авторы, обложка): сначала из кэша, затем через OPDS.
     
     Args:
         book_id: ID книги
@@ -150,9 +151,82 @@ async def get_book_meta(book_id: str, opds: FlibustaOPDS, cache_service: CacheSe
     return info or cached or {}
 
 
+async def collect_catalog_sources(book_id: str, meta: Dict, title: str, authors: List[str],
+                                  opds: FlibustaOPDS) -> List[Dict]:
+    """
+    Собирает ссылки на обложки из каталога: обложку этой книги и обложки других изданий.
+    
+    Алгоритм:
+        1. Берёт обложку самой книги (та, что показана в сообщении с форматами)
+        2. Ищет в каталоге это же название и берёт обложки записей, у которых совпадает
+           название (без пометок в скобках) и пересекается фамилия автора
+        3. Убирает повторяющиеся ссылки; других изданий не больше MAX_EDITIONS
+    
+    Args:
+        book_id: ID книги
+        meta: Данные книги (из кэша или OPDS)
+        title: Название книги
+        authors: Список авторов
+        opds: Клиент OPDS
+        
+    Returns:
+        List[Dict]: Источники [{'url', 'label'}] по порядку
+    """
+    sources: List[Dict] = []
+    seen = set()
+
+    def add(url, label: str):
+        if url and url not in seen:
+            seen.add(url)
+            sources.append({'url': url, 'label': label})
+
+    add(meta.get('cover_url'), "каталог, эта книга")
+
+    try:
+        found = await opds.search_books(clean_title(title), limit=30)
+    except Exception as e:
+        logger.warning(f"[COVER] не удалось найти другие издания: {e!r}")
+        found = []
+
+    target_title = normalize_title(title)
+    target_authors = set(author_tokens(authors))
+    editions = 0
+    for book in found:
+        if str(book.get('book_id')) == str(book_id) or not book.get('cover_url'):
+            continue
+        if normalize_title(book.get('title') or '') != target_title:
+            continue
+        candidate_authors = set(author_tokens(book.get('authors') or []))
+        if target_authors and candidate_authors and not (target_authors & candidate_authors):
+            continue
+        add(book['cover_url'], "каталог, другое издание")
+        editions += 1
+        if editions >= MAX_EDITIONS:
+            break
+
+    logger.info(f"[COVER] книга {book_id}: найдено в каталоге {len(found)}, других изданий с обложкой {editions}, "
+                f"всего источников {len(sources)}")
+    return sources
+
+
+def _caption(number: int, cover: Dict) -> str:
+    """
+    Формирует подпись к варианту обложки: номер и источник.
+    
+    Args:
+        number: Номер варианта (с 1)
+        cover: Обложка (поле 'label' — источник)
+        
+    Returns:
+        str: Текст подписи
+    """
+    label = cover.get('label')
+    return f"Вариант {number} — {label}" if label else f"Вариант {number}"
+
+
 async def send_covers(message: types.Message, covers: List[Dict]) -> Tuple[List[Dict], List[int]]:
     """
-    Отправляет найденные обложки пользователю альбомом с подписями «Вариант N».
+    Отправляет найденные обложки пользователю альбомом с подписями «Вариант N — источник».
     
     Алгоритм:
         1. Пытается отправить все варианты одним альбомом
@@ -167,21 +241,22 @@ async def send_covers(message: types.Message, covers: List[Dict]) -> Tuple[List[
     """
     media = [
         InputMediaPhoto(media=BufferedInputFile(c['data'], filename=f"cover{i}.{c['ext']}"),
-                        caption=f"Вариант {i}")
+                        caption=_caption(i, c))
         for i, c in enumerate(covers, 1)
     ]
-    try:
-        sent_messages = await message.answer_media_group(media)
-        return covers, [m.message_id for m in sent_messages]
-    except Exception as e:
-        logger.warning(f"Не удалось отправить альбом, отправляю по одной: {e}")
+    if len(media) >= 2:
+        try:
+            sent_messages = await message.answer_media_group(media)
+            return covers, [m.message_id for m in sent_messages]
+        except Exception as e:
+            logger.warning(f"Не удалось отправить альбом, отправляю по одной: {e}")
 
     sent, ids = [], []
     for cover in covers:
         try:
             msg = await message.answer_photo(
                 BufferedInputFile(cover['data'], filename=f"cover.{cover['ext']}"),
-                caption=f"Вариант {len(sent) + 1}"
+                caption=_caption(len(sent) + 1, cover)
             )
         except Exception as e:
             logger.warning(f"Telegram не принял картинку: {e}")
@@ -197,14 +272,15 @@ async def process_pickcover_callback(
         cache_service: CacheService
 ):
     """
-    Обработчик кнопки «Выбрать обложку»: ищет обложки в интернете и показывает варианты.
+    Обработчик кнопки «Выбрать обложку»: ищет варианты обложек и показывает их.
     
     Алгоритм:
         1. Отвечает на callback-запрос и извлекает ID книги
         2. Определяет название и автора книги
-        3. Ищет до 3 подходящих обложек в интернете
-        4. Отправляет их альбомом и показывает кнопки выбора
-        5. Запоминает варианты в памяти до выбора пользователя
+        3. Собирает обложки из каталога: этой книги и других изданий
+        4. Ищет обложки (сначала каталог, затем Open Library, Google Books и интернет), всего до 3
+        5. Отправляет их альбомом и показывает кнопки выбора
+        6. Запоминает варианты в памяти до выбора пользователя
     
     Args:
         callback: Объект callback-запроса от пользователя
@@ -225,7 +301,7 @@ async def process_pickcover_callback(
     user_id = callback.from_user.id
     logger.info(f"Поиск обложек для книги {book_id}, пользователь={user_id}")
 
-    status = await callback.message.answer("🔍 Ищу обложки в интернете...")
+    status = await callback.message.answer("🔍 Ищу обложки...")
     try:
         meta = await get_book_meta(book_id, opds, cache_service)
         title = meta.get('title')
@@ -234,7 +310,8 @@ async def process_pickcover_callback(
             await status.edit_text("❌ Не удалось определить название книги для поиска обложки.")
             return
 
-        covers = await find_covers(title, authors)
+        sources = await collect_catalog_sources(book_id, meta, title, authors, opds)
+        covers = await find_covers(title, authors, local_sources=sources)
         if not covers:
             await status.edit_text(
                 "❌ Не удалось найти подходящие обложки. Попробуйте позже."
@@ -314,7 +391,7 @@ async def process_setcover_callback(
     cover = data['covers'][index]
     title = data['title']
     authors = ', '.join(data['authors'] or [])
-    logger.info(f"Выбрана обложка {index + 1} для книги {book_id}, пользователь={user_id}")
+    logger.info(f"Выбрана обложка {index + 1} ({cover.get('label')}) для книги {book_id}, пользователь={user_id}")
 
     status = await callback.message.answer("⏳ Вставляю обложку в EPUB...")
     workdir = tempfile.mkdtemp(prefix="cover_")
