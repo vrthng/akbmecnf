@@ -22,23 +22,85 @@ class FlibustaOPDS:
         self.base_url = config.FLIBUSTA_OPDS_BASE_URL
         self.session = None
 
-    async def _get_session(self):
-        """
-        Получить или создать HTTP сессию для запросов.
-        
-        Алгоритм:
-            1. Проверяет наличие активной сессии
-            2. Если сессии нет или она закрыта, создает новую с таймаутом
-            3. Возвращает активную сессию
-        
-        Returns:
-            aiohttp.ClientSession: HTTP сессия для выполнения запросов
-        """
-        if self.session is None or self.session.closed:
-            logger.debug("Создание новой HTTP сессии")
-            timeout = aiohttp.ClientTimeout(total=config.REQUEST_TIMEOUT)
-            self.session = aiohttp.ClientSession(timeout=timeout)
-        return self.session
+    async def search_books(self, query: str, limit: int = config.MAX_SEARCH_RESULTS) -> List[Dict]:
+    session = await self._get_session()
+    ns = {'atom': 'http://www.w3.org/2005/Atom'}
+    atom = '{http://www.w3.org/2005/Atom}'
+
+    url = f"{self.base_url}/search"
+    params = {'searchTerm': query, 'searchType': 'books'}
+    results: List[Dict] = []
+    seen_ids = set()
+    max_pages = 5  # safety cap against endless paging
+
+    try:
+        for _ in range(max_pages):
+            async with session.get(url, params=params) as response:
+                if response.status != 200:
+                    logger.warning(f"Ошибка OPDS API: статус {response.status} для запроса '{query}'")
+                    break
+                content = await response.text()
+
+            try:
+                root = ET.fromstring(content)
+            except ET.ParseError as e:
+                logger.error(f"Ошибка парсинга XML для запроса '{query}': {e}", exc_info=True)
+                break
+
+            entries = root.findall('.//atom:entry', ns) or root.findall(f'.//{atom}entry')
+            if not entries:
+                break
+
+            for entry in entries:
+                links = entry.findall('atom:link', ns) or entry.findall(f'{atom}link')
+                has_download_link = False
+                is_catalog = False
+                for link in links:
+                    rel = link.get('rel', '')
+                    link_type = link.get('type', '')
+                    if rel.startswith('http://opds-spec.org/acquisition'):
+                        has_download_link = True
+                    if ('catalog' in link_type.lower() and 'atom+xml' in link_type.lower()
+                            and 'acquisition' not in rel):
+                        is_catalog = True
+                if is_catalog or not has_download_link:
+                    continue
+
+                book_data = self._parse_opds_entry(entry)
+                if not book_data:
+                    continue
+                book_id = self._extract_book_id(book_data.get('id', ''))
+                if not book_id or book_id in seen_ids:
+                    continue
+                book_data['book_id'] = book_id
+                seen_ids.add(book_id)
+                results.append(book_data)
+                if len(results) >= limit:
+                    break
+
+            if len(results) >= limit:
+                break
+
+            # Find the link to the next page of results
+            next_href = None
+            for link in root.findall('atom:link', ns) or root.findall(f'{atom}link'):
+                if link.get('rel') == 'next':
+                    next_href = link.get('href')
+                    break
+            if not next_href:
+                break
+            url = urljoin(config.FLIBUSTA_BASE_URL, next_href)
+            params = None  # the next URL already contains the query string
+
+        logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}'")
+        return results
+
+    except aiohttp.ClientError as e:
+        logger.error(f"Ошибка HTTP запроса при поиске '{query}': {e}", exc_info=True)
+        return results
+    except Exception as e:
+        logger.error(f"Ошибка поиска для запроса '{query}': {e}", exc_info=True)
+        return results
 
     async def close(self):
         """
