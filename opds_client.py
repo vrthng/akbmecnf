@@ -1,7 +1,7 @@
 import asyncio
 import re
 import xml.etree.ElementTree as ET
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from urllib.parse import urljoin
 
 import aiohttp
@@ -17,6 +17,9 @@ AUTHOR_FETCH_CONCURRENCY = 5    # сколько страниц каталога
 AUTHOR_SEARCH_PAGES = 3         # сколько страниц выдачи поиска авторов смотреть для одного слова
 AUTHOR_PAGE_THRESHOLD = 10      # если на странице >= стольких авторов, смотрим следующие страницы
 MAX_AUTHORS_LIST = 40           # сколько авторов показывать в списке
+
+RETRY_STATUSES = (429, 500, 502, 503, 504)  # временные ошибки сервера, при которых запрос повторяется
+FEED_RETRIES = 3                            # сколько повторов делать (паузы 1, 2, 4 секунды)
 
 
 class FlibustaOPDS:
@@ -254,15 +257,17 @@ class FlibustaOPDS:
         """
         return text.lower().replace('ё', 'е')
 
-    async def _get_feed(self, url: str, params: Optional[Dict] = None, retries: int = 1):
+    async def _get_feed(self, url: str, params: Optional[Dict] = None, retries: int = FEED_RETRIES):
         """
         Загружает OPDS-ленту и возвращает корневой XML элемент.
         
         Алгоритм:
             1. Выполняет GET запрос
-            2. При сетевой ошибке, таймауте или статусе 429/5xx делает одну повторную попытку
+            2. При временной ошибке сервера (429, 500, 502, 503, 504), сетевой ошибке,
+               таймауте или битом ответе повторяет запрос до `retries` раз
+               с паузами 1, 2, 4 секунды
             3. Проверяет статус и парсит XML
-            4. Возвращает корень или None при ошибке
+            4. Возвращает корень или None, если все попытки неудачны
         
         Args:
             url: URL ленты
@@ -274,25 +279,29 @@ class FlibustaOPDS:
         """
         session = await self._get_session()
         for attempt in range(retries + 1):
+            last = attempt >= retries
             try:
                 async with session.get(url, params=params) as response:
-                    logger.info(f"[SEARCH v7] GET {response.url} -> {response.status}")
-                    if response.status in (429, 500, 502, 503, 504) and attempt < retries:
-                        await asyncio.sleep(1)
-                        continue
-                    if response.status != 200:
+                    logger.info(f"[SEARCH v8] GET {response.url} -> {response.status}")
+                    if response.status in RETRY_STATUSES and not last:
+                        logger.warning(f"[SEARCH v8] временная ошибка {response.status}, "
+                                       f"повтор {attempt + 1}/{retries} через {2 ** attempt} с")
+                    elif response.status != 200:
                         return None
-                    content = await response.text()
-                return ET.fromstring(content)
+                    else:
+                        content = await response.text()
+                        return ET.fromstring(content)
             except ET.ParseError as e:
-                logger.error(f"Ошибка парсинга XML ({url}): {e}", exc_info=True)
-                return None
+                if last:
+                    logger.error(f"Ошибка парсинга XML ({url}): {e}")
+                    return None
+                logger.warning(f"[SEARCH v8] битый ответ, повтор {attempt + 1}/{retries}: {e}")
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                if attempt < retries:
-                    await asyncio.sleep(1)
-                    continue
-                logger.error(f"Ошибка запроса ({url}): {e!r}")
-                return None
+                if last:
+                    logger.error(f"Ошибка запроса ({url}): {e!r}")
+                    return None
+                logger.warning(f"[SEARCH v8] сетевая ошибка {e!r}, повтор {attempt + 1}/{retries}")
+            await asyncio.sleep(2 ** attempt)
         return None
 
     @staticmethod
@@ -482,7 +491,7 @@ class FlibustaOPDS:
             List[Dict]: Список словарей с данными найденных книг
         """
         q = self._normalize_query(query)
-        logger.info(f"[SEARCH v7] поиск по КНИГЕ: '{query}' -> '{q}', limit={limit}")
+        logger.info(f"[SEARCH v8] поиск по КНИГЕ: '{query}' -> '{q}', limit={limit}")
         try:
             results = await self._fetch_books(
                 f"{self.base_url}/search", {'searchTerm': q, 'searchType': 'books'}, limit
@@ -592,7 +601,7 @@ class FlibustaOPDS:
         if not words:
             return []
         nwords = [self._norm(w) for w in words]
-        logger.info(f"[SEARCH v7] поиск АВТОРОВ: '{query}' -> слова {words}")
+        logger.info(f"[SEARCH v8] поиск АВТОРОВ: '{query}' -> слова {words}")
 
         try:
             found: Dict[str, Dict] = {}
@@ -620,7 +629,7 @@ class FlibustaOPDS:
                         idx += 1
 
             ranked = self._score_authors(list(found.values()), matched, nwords)
-            logger.info(f"[SEARCH v7] авторов найдено: {len(ranked)}, "
+            logger.info(f"[SEARCH v8] авторов найдено: {len(ranked)}, "
                         f"топ: {[(a['name'], len(matched.get(a['id'], ()))) for a in ranked[:3]]}")
             return ranked[:MAX_AUTHORS_LIST]
         except Exception as e:
@@ -673,7 +682,7 @@ class FlibustaOPDS:
                 if len(results) >= limit:
                     break
             if failed:
-                logger.warning(f"[SEARCH v7] автор {author_id}: не удалось загрузить страниц: {failed}")
+                logger.warning(f"[SEARCH v8] автор {author_id}: не удалось загрузить страниц: {failed}")
 
         return results
 
@@ -699,14 +708,14 @@ class FlibustaOPDS:
         if total_hint > 0:
             max_pages = min(max_pages, -(-total_hint // AUTHOR_BOOKS_PAGE_SIZE) + 1)
 
-        logger.info(f"[SEARCH v7] книги автора {author_id}: ожидается {total_hint}, страниц до {max_pages}")
+        logger.info(f"[SEARCH v8] книги автора {author_id}: ожидается {total_hint}, страниц до {max_pages}")
         try:
             for catalog in ('alphabet', 'time'):
                 books = await self._fetch_author_catalog(author_id, catalog, max_pages, limit)
                 if books:
-                    logger.info(f"[SEARCH v7] автор {author_id}: каталог '{catalog}', книг {len(books)}")
+                    logger.info(f"[SEARCH v8] автор {author_id}: каталог '{catalog}', книг {len(books)}")
                     return books[:limit]
-                logger.warning(f"[SEARCH v7] автор {author_id}: каталог '{catalog}' пуст или недоступен")
+                logger.warning(f"[SEARCH v8] автор {author_id}: каталог '{catalog}' пуст или недоступен")
             return []
         except Exception as e:
             logger.error(f"Ошибка загрузки книг автора {author_id}: {e}", exc_info=True)
