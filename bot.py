@@ -99,6 +99,18 @@ async def process_cancelcover_callback_handler(callback):
     await addcover.process_cancelcover_callback(callback)
 
 
+@dp.callback_query(lambda c: c.data.startswith("uploadcover_"), WhitelistFilter())
+async def process_uploadcover_callback_handler(callback):
+    logger.debug(f"Получен callback uploadcover_ от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await addcover.process_uploadcover_callback(callback)
+
+
+@dp.callback_query(lambda c: c.data == "cancelupload", WhitelistFilter())
+async def process_cancelupload_callback_handler(callback):
+    logger.debug(f"Получен callback cancelupload от пользователя {callback.from_user.id}")
+    await addcover.process_cancelupload_callback(callback)
+
+
 @dp.callback_query(lambda c: c.data in ("mode_book", "mode_author"), WhitelistFilter())
 async def process_mode_callback_handler(callback):
     logger.debug(f"Получен callback выбора режима от пользователя {callback.from_user.id}, данные: {callback.data}")
@@ -123,9 +135,26 @@ async def process_back_callback_handler(callback):
     await callbacks.process_back_callback(callback)
 
 
+# Картинка для обложки: срабатывает только если пользователь нажал «Загрузить обложку».
+# Должен стоять ПЕРЕД общим обработчиком текста.
+@dp.message(WhitelistFilter(), addcover.has_pending_upload)
+async def upload_cover_message_handler(message):
+    logger.debug(f"Получена картинка для обложки от пользователя {message.from_user.id}")
+    await addcover.process_upload_message(message, opds, cache_service)
+
+
 # Регистрация обработчика текстовых сообщений
 @dp.message(WhitelistFilter())
 async def handle_text_message_handler(message):
+    if not message.text:
+        # Фото/файл без ожидающей загрузки: подсказываем, как использовать картинку
+        # (для альбомов из нескольких картинок подсказка не повторяется)
+        if (message.photo or message.document) and not message.media_group_id:
+            await message.answer(
+                "ℹ️ Чтобы использовать картинку как обложку, нажмите «📎 Загрузить обложку» "
+                "под EPUB-файлом, а затем пришлите картинку."
+            )
+        return
     logger.debug(
         f"Получено текстовое сообщение от пользователя {message.from_user.id}, текст: '{message.text[:50]}...'")
     await messages.handle_text_message(message, opds, cache_service)
