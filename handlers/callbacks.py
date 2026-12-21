@@ -1,11 +1,19 @@
 """
 Обработчики callback-запросов.
 """
+import asyncio
 import base64
 import json
 import os
+import re
+import shutil
+import tempfile
+
+import aiohttp
 from aiogram import types
-from aiogram.types import FSInputFile
+from aiogram.types import FSInputFile, InlineKeyboardButton
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
 import config
 from handlers.search import (
     search_books, search_authors_list, show_authors_page, show_author_books,
@@ -14,6 +22,7 @@ from handlers.search import (
 from keyboards.builders import build_book_formats_keyboard, build_results_keyboard
 from opds_client import FlibustaOPDS
 from services.cache import CacheService
+from services.cover import fetch_cover, unwrap_epub, epub_has_cover, add_cover_to_epub
 from services.download import DownloadService
 from utils.logger import logger
 
@@ -46,6 +55,76 @@ def extract_book_id_from_callback(callback_data: str) -> str:
         return book_data.get('id')
     except:
         return book_id_or_data
+
+
+def build_epub_keyboard(book_id: str):
+    """
+    Создает клавиатуру с кнопкой «Добавить обложку» под загруженным EPUB.
+    
+    Алгоритм:
+        1. Создает кнопку с callback_data addcover_<book_id>
+        2. Возвращает готовую разметку для сообщения
+    
+    Args:
+        book_id: ID книги на Flibusta
+        
+    Returns:
+        InlineKeyboardMarkup: Разметка с одной кнопкой
+    """
+    keyboard = InlineKeyboardBuilder()
+    keyboard.add(InlineKeyboardButton(text="🖼 Добавить обложку", callback_data=f"addcover_{book_id}"))
+    return keyboard.as_markup()
+
+
+def safe_filename(title: str) -> str:
+    """
+    Делает безопасное имя файла из названия книги.
+    
+    Args:
+        title: Название книги
+        
+    Returns:
+        str: Имя файла без запрещённых символов
+    """
+    name = re.sub(r'[\\/:*?"<>|\r\n]+', '_', title or '').strip()[:80]
+    return name or "book"
+
+
+async def download_to_file(session: aiohttp.ClientSession, url: str, path: str) -> bool:
+    """
+    Скачивает файл по URL на диск с ограничением размера.
+    
+    Алгоритм:
+        1. Выполняет GET запрос
+        2. Пишет данные на диск частями
+        3. Прерывает загрузку, если размер превышает MAX_FILE_SIZE
+    
+    Args:
+        session: HTTP сессия
+        url: Адрес файла
+        path: Куда сохранить
+        
+    Returns:
+        bool: True, если файл скачан
+    """
+    max_size = getattr(config, 'MAX_FILE_SIZE', 50 * 1024 * 1024)
+    try:
+        async with session.get(url, allow_redirects=True) as resp:
+            if resp.status != 200:
+                logger.warning(f"Скачивание {url}: статус {resp.status}")
+                return False
+            size = 0
+            with open(path, "wb") as f:
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    size += len(chunk)
+                    if size > max_size:
+                        logger.warning(f"Файл {url} больше лимита {max_size} байт")
+                        return False
+                    f.write(chunk)
+        return True
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        logger.error(f"Ошибка скачивания {url}: {e!r}")
+        return False
 
 
 async def process_mode_callback(
@@ -382,7 +461,7 @@ async def process_download_callback(
         5. Отправляет сообщение о прогрессе загрузки
         6. Выполняет загрузку файла через download_service
         7. Формирует подпись для файла
-        8. Отправляет файл пользователю
+        8. Отправляет файл пользователю; для EPUB добавляет кнопку «Добавить обложку»
         9. Удаляет временный файл и сообщение о прогрессе
     
     Args:
@@ -443,9 +522,11 @@ async def process_download_callback(
 
             caption = download_service.get_caption_for_book(book_info_for_caption, file_type)
 
+            markup = build_epub_keyboard(book_id) if file_type.lower() == 'epub' else None
             await callback.message.answer_document(
                 file_to_send,
-                caption=caption
+                caption=caption,
+                reply_markup=markup
             )
 
             # Очистка временных файлов
@@ -471,6 +552,103 @@ async def process_download_callback(
         await callback.message.answer(
             f"❌ Произошла ошибка: {str(e)}"
         )
+
+
+async def process_addcover_callback(
+        callback: types.CallbackQuery,
+        opds: FlibustaOPDS,
+        cache_service: CacheService
+):
+    """
+    Обработчик кнопки «Добавить обложку»: создаёт EPUB с обложкой и отправляет его.
+    
+    Алгоритм:
+        1. Отвечает на callback-запрос и извлекает ID книги (addcover_<id>)
+        2. Получает обложку книги (cover_url) через OPDS
+        3. Заново скачивает EPUB с Flibusta во временную папку
+        4. Если в EPUB уже есть обложка, сообщает об этом и выходит
+        5. Скачивает изображение обложки
+        6. Создаёт новый EPUB с обложкой и отправляет его пользователю
+        7. Удаляет временные файлы
+    
+    Args:
+        callback: Объект callback-запроса от пользователя
+        opds: Клиент OPDS для работы с Flibusta
+        cache_service: Сервис кэширования результатов
+    """
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Ошибка при ответе на callback: {e}")
+
+    parts = callback.data.split("_", 1)
+    if len(parts) < 2 or not parts[1].isdigit():
+        logger.warning(f"Неверный формат callback данных: {callback.data}")
+        return
+
+    book_id = parts[1]
+    logger.info(f"Запрос обложки для книги {book_id}, пользователь={callback.from_user.id}")
+
+    status = await callback.message.answer("⏳ Добавляю обложку... это может занять до минуты.")
+    workdir = tempfile.mkdtemp(prefix="cover_")
+
+    try:
+        book_info = await opds.get_book_info(book_id) or {}
+        title = book_info.get('title') or f"Книга {book_id}"
+        authors = ', '.join(book_info.get('authors', []))
+        cover_url = book_info.get('cover_url')
+
+        if not cover_url:
+            await status.edit_text("❌ У этой книги нет обложки на Flibusta, добавлять нечего.")
+            return
+
+        session = await opds._get_session()
+
+        raw_path = os.path.join(workdir, "download.bin")
+        if not await download_to_file(session, f"{config.FLIBUSTA_BOOK_URL}/{book_id}/epub", raw_path):
+            await status.edit_text("❌ Не удалось скачать EPUB с Flibusta. Попробуйте позже.")
+            return
+
+        epub_path = unwrap_epub(raw_path, workdir)
+        if not epub_path:
+            await status.edit_text("❌ Flibusta вернула файл, который не является EPUB.")
+            return
+
+        if epub_has_cover(epub_path):
+            await status.edit_text("ℹ️ В этом EPUB обложка уже есть, добавлять не нужно.")
+            return
+
+        cover = await fetch_cover(session, cover_url)
+        if not cover:
+            await status.edit_text("❌ Не удалось загрузить изображение обложки.")
+            return
+        cover_bytes, ext = cover
+
+        out_path = os.path.join(workdir, f"{safe_filename(title)}.epub")
+        ok = await asyncio.to_thread(add_cover_to_epub, epub_path, out_path, cover_bytes, ext)
+        if not ok:
+            await status.edit_text("❌ Не удалось добавить обложку в этот EPUB.")
+            return
+
+        caption = f"📖 {title}"
+        if authors:
+            caption += f"\n👤 {authors}"
+        caption += "\n🖼 с обложкой"
+        await callback.message.answer_document(FSInputFile(out_path, filename=os.path.basename(out_path)),
+                                               caption=caption[:1024])
+        try:
+            await status.delete()
+        except Exception:
+            pass
+
+    except Exception as e:
+        logger.error(f"Ошибка добавления обложки для книги {book_id}: {e}", exc_info=True)
+        try:
+            await status.edit_text(f"❌ Произошла ошибка: {str(e)}")
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 async def process_back_callback(callback: types.CallbackQuery):
