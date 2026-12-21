@@ -1,7 +1,7 @@
 import asyncio
 import re
 import xml.etree.ElementTree as ET
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 from urllib.parse import urljoin
 
 import aiohttp
@@ -276,7 +276,7 @@ class FlibustaOPDS:
         for attempt in range(retries + 1):
             try:
                 async with session.get(url, params=params) as response:
-                    logger.info(f"[SEARCH v6] GET {response.url} -> {response.status}")
+                    logger.info(f"[SEARCH v7] GET {response.url} -> {response.status}")
                     if response.status in (429, 500, 502, 503, 504) and attempt < retries:
                         await asyncio.sleep(1)
                         continue
@@ -482,7 +482,7 @@ class FlibustaOPDS:
             List[Dict]: Список словарей с данными найденных книг
         """
         q = self._normalize_query(query)
-        logger.info(f"[SEARCH v6] поиск по КНИГЕ: '{query}' -> '{q}', limit={limit}")
+        logger.info(f"[SEARCH v7] поиск по КНИГЕ: '{query}' -> '{q}', limit={limit}")
         try:
             results = await self._fetch_books(
                 f"{self.base_url}/search", {'searchTerm': q, 'searchType': 'books'}, limit
@@ -507,7 +507,7 @@ class FlibustaOPDS:
                (из текста вида «158 книг»)
         
         Args:
-            term: Одно слово для поиска (Flibusta ищет по началу фамилии)
+            term: Одно слово для поиска (Flibusta ищет по началу фамилии и по псевдонимам)
             page: Номер страницы выдачи, начиная с 0
             
         Returns:
@@ -534,54 +534,51 @@ class FlibustaOPDS:
             })
         return authors
 
-    def _rank_authors(self, authors: List[Dict], nwords: List[str]) -> Tuple[List[Dict], bool]:
+    def _score_authors(self, authors: List[Dict], matched: Dict[str, set], nwords: List[str]) -> List[Dict]:
         """
-        Фильтрует и сортирует найденных авторов по запросу.
+        Сортирует найденных авторов по релевантности.
         
         Алгоритм:
-            1. Для каждого автора считает, сколько слов запроса начинают какое-либо слово его имени
-            2. Если есть авторы, совпавшие по всем словам, оставляет только их
-            3. Иначе оставляет всех, совпавших хотя бы по одному слову
-            4. Сортирует по числу книг (по убыванию), затем по имени
+            1. found_by: по скольким словам запроса Flibusta вернула этого автора
+               (это учитывает псевдонимы: Роулинг находится по слову «гэлбрейт»)
+            2. name_hits: сколько слов запроса есть в имени автора (для подсказки)
+            3. Сортирует: сначала по found_by, затем по name_hits, затем по числу книг
         
         Args:
             authors: Кандидаты {'id', 'name', 'count'}
+            matched: Для каждого ID автора — множество слов запроса, по которым он найден
             nwords: Слова запроса в нормализованном виде
             
         Returns:
-            Tuple[List[Dict], bool]: (отсортированный список, есть ли полные совпадения)
+            List[Dict]: Отсортированный список авторов
         """
         scored = []
         for author in authors:
             tokens = re.findall(r"\w+", self._norm(author['name']))
-            hits = sum(1 for w in nwords if any(t.startswith(w) for t in tokens))
-            scored.append((hits, author))
+            name_hits = sum(1 for w in nwords if any(t.startswith(w) for t in tokens))
+            found_by = len(matched.get(author['id'], ()))
+            scored.append((found_by, name_hits, author))
 
-        full = [a for hits, a in scored if hits == len(nwords)]
-        if full:
-            chosen, has_full = full, True
-        else:
-            chosen = [a for hits, a in scored if hits > 0] or [a for _, a in scored]
-            has_full = False
-
-        chosen.sort(key=lambda a: (-a['count'], a['name']))
-        return chosen, has_full
+        scored.sort(key=lambda x: (-x[0], -x[1], -x[2]['count'], x[2]['name']))
+        return [author for _, _, author in scored]
 
     async def search_authors(self, query: str) -> List[Dict]:
         """
-        Ищет авторов по имени. Flibusta сопоставляет весь запрос с началом фамилии,
-        поэтому многословные запросы («джоан роулинг») по ней не работают.
+        Ищет авторов по имени, фамилии или псевдониму.
+        
+        Flibusta сопоставляет слово запроса с началом фамилии или с псевдонимом автора,
+        поэтому каждое слово ищется отдельно, а результаты объединяются. Локально авторы
+        не отбрасываются по имени: если Flibusta вернула автора по слову, он попадает в список.
         
         Алгоритм:
             1. Разбивает запрос на слова (не более 3)
-            2. Параллельно ищет каждое слово отдельно (страница 0)
-            3. Объединяет авторов и оставляет тех, у кого имя содержит все слова запроса
-            4. Если полного совпадения ещё нет (или слово одно) и страница была большой,
-               догружает следующие страницы выдачи для этих слов
-            5. Возвращает до MAX_AUTHORS_LIST авторов, отсортированных по числу книг
+            2. Параллельно ищет каждое слово (страница 0)
+            3. Если на странице много авторов, догружает ещё страницы этого слова
+            4. Объединяет авторов по ID и сортирует по релевантности (_score_authors)
+            5. Возвращает до MAX_AUTHORS_LIST авторов
         
         Args:
-            query: Запрос пользователя (имя и/или фамилия автора)
+            query: Запрос пользователя (имя, фамилия или псевдоним автора)
             
         Returns:
             List[Dict]: Список авторов {'id', 'name', 'count'}
@@ -595,30 +592,36 @@ class FlibustaOPDS:
         if not words:
             return []
         nwords = [self._norm(w) for w in words]
-        logger.info(f"[SEARCH v6] поиск АВТОРОВ: '{query}' -> слова {words}")
+        logger.info(f"[SEARCH v7] поиск АВТОРОВ: '{query}' -> слова {words}")
 
         try:
             found: Dict[str, Dict] = {}
+            matched: Dict[str, set] = {}
 
-            first_pages = await asyncio.gather(*[self._search_authors_page(w, 0) for w in words])
-            for page_list in first_pages:
+            def collect(term: str, page_list: Optional[List[Dict]]):
                 for author in page_list or []:
                     found.setdefault(author['id'], author)
+                    matched.setdefault(author['id'], set()).add(term)
 
-            ranked, has_full = self._rank_authors(list(found.values()), nwords)
+            first_pages = await asyncio.gather(*[self._search_authors_page(w, 0) for w in words])
+            for w, page_list in zip(words, first_pages):
+                collect(w, page_list)
 
             need_more = [w for w, lst in zip(words, first_pages)
                          if lst and len(lst) >= AUTHOR_PAGE_THRESHOLD]
-            if need_more and not (len(words) > 1 and has_full):
+            if need_more:
                 tasks = [self._search_authors_page(w, p)
                          for w in need_more for p in range(1, AUTHOR_SEARCH_PAGES)]
                 more_pages = await asyncio.gather(*tasks)
-                for page_list in more_pages:
-                    for author in page_list or []:
-                        found.setdefault(author['id'], author)
-                ranked, has_full = self._rank_authors(list(found.values()), nwords)
+                idx = 0
+                for w in need_more:
+                    for _ in range(1, AUTHOR_SEARCH_PAGES):
+                        collect(w, more_pages[idx])
+                        idx += 1
 
-            logger.info(f"[SEARCH v6] авторов найдено: {len(ranked)} (полное совпадение: {has_full})")
+            ranked = self._score_authors(list(found.values()), matched, nwords)
+            logger.info(f"[SEARCH v7] авторов найдено: {len(ranked)}, "
+                        f"топ: {[(a['name'], len(matched.get(a['id'], ()))) for a in ranked[:3]]}")
             return ranked[:MAX_AUTHORS_LIST]
         except Exception as e:
             logger.error(f"Ошибка поиска авторов для запроса '{query}': {e}", exc_info=True)
@@ -670,7 +673,7 @@ class FlibustaOPDS:
                 if len(results) >= limit:
                     break
             if failed:
-                logger.warning(f"[SEARCH v6] автор {author_id}: не удалось загрузить страниц: {failed}")
+                logger.warning(f"[SEARCH v7] автор {author_id}: не удалось загрузить страниц: {failed}")
 
         return results
 
@@ -696,14 +699,14 @@ class FlibustaOPDS:
         if total_hint > 0:
             max_pages = min(max_pages, -(-total_hint // AUTHOR_BOOKS_PAGE_SIZE) + 1)
 
-        logger.info(f"[SEARCH v6] книги автора {author_id}: ожидается {total_hint}, страниц до {max_pages}")
+        logger.info(f"[SEARCH v7] книги автора {author_id}: ожидается {total_hint}, страниц до {max_pages}")
         try:
             for catalog in ('alphabet', 'time'):
                 books = await self._fetch_author_catalog(author_id, catalog, max_pages, limit)
                 if books:
-                    logger.info(f"[SEARCH v6] автор {author_id}: каталог '{catalog}', книг {len(books)}")
+                    logger.info(f"[SEARCH v7] автор {author_id}: каталог '{catalog}', книг {len(books)}")
                     return books[:limit]
-                logger.warning(f"[SEARCH v6] автор {author_id}: каталог '{catalog}' пуст или недоступен")
+                logger.warning(f"[SEARCH v7] автор {author_id}: каталог '{catalog}' пуст или недоступен")
             return []
         except Exception as e:
             logger.error(f"Ошибка загрузки книг автора {author_id}: {e}", exc_info=True)
