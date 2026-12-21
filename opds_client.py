@@ -22,85 +22,23 @@ class FlibustaOPDS:
         self.base_url = config.FLIBUSTA_OPDS_BASE_URL
         self.session = None
 
-    async def search_books(self, query: str, limit: int = config.MAX_SEARCH_RESULTS) -> List[Dict]:
-    session = await self._get_session()
-    ns = {'atom': 'http://www.w3.org/2005/Atom'}
-    atom = '{http://www.w3.org/2005/Atom}'
-
-    url = f"{self.base_url}/search"
-    params = {'searchTerm': query, 'searchType': 'books'}
-    results: List[Dict] = []
-    seen_ids = set()
-    max_pages = 5  # safety cap against endless paging
-
-    try:
-        for _ in range(max_pages):
-            async with session.get(url, params=params) as response:
-                if response.status != 200:
-                    logger.warning(f"Ошибка OPDS API: статус {response.status} для запроса '{query}'")
-                    break
-                content = await response.text()
-
-            try:
-                root = ET.fromstring(content)
-            except ET.ParseError as e:
-                logger.error(f"Ошибка парсинга XML для запроса '{query}': {e}", exc_info=True)
-                break
-
-            entries = root.findall('.//atom:entry', ns) or root.findall(f'.//{atom}entry')
-            if not entries:
-                break
-
-            for entry in entries:
-                links = entry.findall('atom:link', ns) or entry.findall(f'{atom}link')
-                has_download_link = False
-                is_catalog = False
-                for link in links:
-                    rel = link.get('rel', '')
-                    link_type = link.get('type', '')
-                    if rel.startswith('http://opds-spec.org/acquisition'):
-                        has_download_link = True
-                    if ('catalog' in link_type.lower() and 'atom+xml' in link_type.lower()
-                            and 'acquisition' not in rel):
-                        is_catalog = True
-                if is_catalog or not has_download_link:
-                    continue
-
-                book_data = self._parse_opds_entry(entry)
-                if not book_data:
-                    continue
-                book_id = self._extract_book_id(book_data.get('id', ''))
-                if not book_id or book_id in seen_ids:
-                    continue
-                book_data['book_id'] = book_id
-                seen_ids.add(book_id)
-                results.append(book_data)
-                if len(results) >= limit:
-                    break
-
-            if len(results) >= limit:
-                break
-
-            # Find the link to the next page of results
-            next_href = None
-            for link in root.findall('atom:link', ns) or root.findall(f'{atom}link'):
-                if link.get('rel') == 'next':
-                    next_href = link.get('href')
-                    break
-            if not next_href:
-                break
-            url = urljoin(config.FLIBUSTA_BASE_URL, next_href)
-            params = None  # the next URL already contains the query string
-
-        logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}'")
-        return results
-
-    except aiohttp.ClientError as e:
-        logger.error(f"Ошибка HTTP запроса при поиске '{query}': {e}", exc_info=True)
-        return results
-    except Exception as e:
-        logger.error(f"Ошибка поиска для запроса '{query}': {e}", exc_info=True)
-        return results
+    async def _get_session(self):
+        """
+        Получить или создать HTTP сессию для запросов.
+        
+        Алгоритм:
+            1. Проверяет наличие активной сессии
+            2. Если сессии нет или она закрыта, создает новую с таймаутом
+            3. Возвращает активную сессию
+        
+        Returns:
+            aiohttp.ClientSession: HTTP сессия для выполнения запросов
+        """
+        if self.session is None or self.session.closed:
+            logger.debug("Создание новой HTTP сессии")
+            timeout = aiohttp.ClientTimeout(total=config.REQUEST_TIMEOUT)
+            self.session = aiohttp.ClientSession(timeout=timeout)
+        return self.session
 
     async def close(self):
         """
@@ -277,17 +215,18 @@ class FlibustaOPDS:
 
     async def search_books(self, query: str, limit: int = config.MAX_SEARCH_RESULTS) -> List[Dict]:
         """
-        Выполняет поиск книг через OPDS API Flibusta.
+        Выполняет поиск книг через OPDS API Flibusta с поддержкой нескольких страниц.
         
         Алгоритм:
             1. Получает HTTP сессию
-            2. Формирует URL и параметры для поиска
-            3. Выполняет GET запрос к OPDS API
-            4. Парсит XML ответ
-            5. Фильтрует результаты, исключая каталоги
-            6. Парсит каждую entry в данные книги
-            7. Ограничивает количество результатов по limit
-            8. Возвращает список найденных книг
+            2. Выполняет GET запрос к OPDS API
+            3. Парсит XML ответ и фильтрует каталоги
+            4. Парсит каждую entry в данные книги, пропуская дубликаты
+            5. Если набрано меньше limit, запрашивает следующую страницу:
+               по ссылке rel="next", а если её нет, через параметр pageNumber
+            6. Останавливается, когда достигнут limit, страницы закончились
+               или новая страница не добавила книг
+            7. Возвращает список найденных книг
         
         Args:
             query: Поисковый запрос (название книги или автор)
@@ -297,38 +236,40 @@ class FlibustaOPDS:
             List[Dict]: Список словарей с данными найденных книг
         """
         session = await self._get_session()
+        ns = {'atom': 'http://www.w3.org/2005/Atom'}
+        atom = '{http://www.w3.org/2005/Atom}'
 
         search_url = f"{self.base_url}/search"
-        params = {
-            'searchTerm': query,
-            'searchType': 'books'
-        }
+        url = search_url
+        params = {'searchTerm': query, 'searchType': 'books'}
+        page = 0
+        max_pages = 5  # защита от бесконечного цикла
+        results: List[Dict] = []
+        seen_ids = set()
 
         try:
-            logger.debug(f"Выполнение поиска через OPDS API: запрос='{query}', limit={limit}")
-            async with session.get(search_url, params=params) as response:
-                if response.status != 200:
-                    logger.warning(f"Ошибка OPDS API: статус {response.status} для запроса '{query}'")
-                    return []
-
-                content = await response.text()
-                logger.debug(f"Получен ответ от OPDS API, размер: {len(content)} байт")
+            for _ in range(max_pages):
+                logger.debug(f"Запрос OPDS: url={url}, params={params}, собрано={len(results)}, limit={limit}")
+                async with session.get(url, params=params) as response:
+                    if response.status != 200:
+                        logger.warning(f"Ошибка OPDS API: статус {response.status} для запроса '{query}'")
+                        break
+                    content = await response.text()
+                    logger.debug(f"Получен ответ от OPDS API, размер: {len(content)} байт")
 
                 try:
                     root = ET.fromstring(content)
                 except ET.ParseError as e:
                     logger.error(f"Ошибка парсинга XML для запроса '{query}': {e}", exc_info=True)
-                    return []
+                    break
 
-                namespace = {'atom': 'http://www.w3.org/2005/Atom'}
-                entries = root.findall('.//atom:entry', namespace)
-
+                entries = root.findall('.//atom:entry', ns) or root.findall(f'.//{atom}entry')
                 if not entries:
-                    entries = root.findall('.//{http://www.w3.org/2005/Atom}entry')
+                    break
 
-                results = []
+                new_count = 0
                 for entry in entries:
-                    links = entry.findall('atom:link', namespace) or entry.findall('{http://www.w3.org/2005/Atom}link')
+                    links = entry.findall('atom:link', ns) or entry.findall(f'{atom}link')
                     has_download_link = False
                     is_catalog = False
 
@@ -336,34 +277,60 @@ class FlibustaOPDS:
                         rel = link.get('rel', '')
                         link_type = link.get('type', '')
 
-                        if ('acquisition' in rel and 'opds-spec.org/acquisition' in rel) or rel.startswith(
-                                'http://opds-spec.org/acquisition'):
+                        if rel.startswith('http://opds-spec.org/acquisition'):
                             has_download_link = True
 
-                        if 'catalog' in link_type.lower() and 'atom+xml' in link_type.lower() and 'acquisition' not in rel:
+                        if ('catalog' in link_type.lower() and 'atom+xml' in link_type.lower()
+                                and 'acquisition' not in rel):
                             is_catalog = True
 
                     if is_catalog or not has_download_link:
                         continue
 
                     book_data = self._parse_opds_entry(entry)
-                    if book_data:
-                        book_id = self._extract_book_id(book_data.get('id', ''))
-                        if book_id:
-                            book_data['book_id'] = book_id
-                        results.append(book_data)
+                    if not book_data:
+                        continue
 
-                        if len(results) >= limit:
-                            break
+                    book_id = self._extract_book_id(book_data.get('id', ''))
+                    if book_id:
+                        if book_id in seen_ids:
+                            continue
+                        seen_ids.add(book_id)
+                        book_data['book_id'] = book_id
 
-                logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}'")
-                return results
+                    results.append(book_data)
+                    new_count += 1
+
+                    if len(results) >= limit:
+                        break
+
+                if len(results) >= limit or new_count == 0:
+                    break
+
+                # Следующая страница: сначала rel="next", иначе pageNumber
+                next_href = None
+                for link in root.findall('atom:link', ns) or root.findall(f'{atom}link'):
+                    if link.get('rel') == 'next':
+                        next_href = link.get('href')
+                        break
+
+                if next_href:
+                    url = urljoin(config.FLIBUSTA_BASE_URL, next_href)
+                    params = None  # URL уже содержит параметры запроса
+                else:
+                    page += 1
+                    url = search_url
+                    params = {'searchTerm': query, 'searchType': 'books', 'pageNumber': page}
+
+            logger.info(f"Поиск завершен: найдено {len(results)} книг по запросу '{query}'")
+            return results
+
         except aiohttp.ClientError as e:
             logger.error(f"Ошибка HTTP запроса при поиске '{query}': {e}", exc_info=True)
-            return []
+            return results
         except Exception as e:
             logger.error(f"Ошибка поиска для запроса '{query}': {e}", exc_info=True)
-            return []
+            return results
 
     async def get_book_info(self, book_id: str) -> Optional[Dict]:
         """
