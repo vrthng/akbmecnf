@@ -80,10 +80,23 @@ async def process_download_callback_handler(callback):
     await callbacks.process_download_callback(callback, opds, cache_service, download_service)
 
 
-@dp.callback_query(lambda c: c.data.startswith("addcover_"), WhitelistFilter())
-async def process_addcover_callback_handler(callback):
-    logger.debug(f"Получен callback addcover_ от пользователя {callback.from_user.id}, данные: {callback.data}")
-    await addcover.process_addcover_callback(callback, opds, cache_service)
+# addcover_ — кнопка из ранее отправленных сообщений, открывает тот же выбор обложки
+@dp.callback_query(lambda c: c.data.startswith(("pickcover_", "addcover_")), WhitelistFilter())
+async def process_pickcover_callback_handler(callback):
+    logger.debug(f"Получен callback выбора обложки от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await addcover.process_pickcover_callback(callback, opds, cache_service)
+
+
+@dp.callback_query(lambda c: c.data.startswith("setcover_"), WhitelistFilter())
+async def process_setcover_callback_handler(callback):
+    logger.debug(f"Получен callback setcover_ от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await addcover.process_setcover_callback(callback, opds, cache_service)
+
+
+@dp.callback_query(lambda c: c.data == "cancelcover", WhitelistFilter())
+async def process_cancelcover_callback_handler(callback):
+    logger.debug(f"Получен callback cancelcover от пользователя {callback.from_user.id}")
+    await addcover.process_cancelcover_callback(callback)
 
 
 @dp.callback_query(lambda c: c.data in ("mode_book", "mode_author"), WhitelistFilter())
