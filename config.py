@@ -1,8 +1,6 @@
 import os
-
 try:
     from dotenv import load_dotenv
-
     load_dotenv()
 except ImportError:
     pass
@@ -22,8 +20,8 @@ FLIBUSTA_OPDS_BASE_URL = "https://flibusta.is/opds"
 FLIBUSTA_BASE_URL = "https://flibusta.is"
 FLIBUSTA_BOOK_URL = f"{FLIBUSTA_BASE_URL}/b"
 
-MAX_SEARCH_RESULTS = 40
+MAX_SEARCH_RESULTS = 60      # максимум результатов при поиске по названию
+MAX_AUTHOR_BOOKS = 400       # максимум книг одного автора
 RESULTS_PER_PAGE = 5
 MAX_FILE_SIZE = 50 * 1024 * 1024
-
 REQUEST_TIMEOUT = 60
