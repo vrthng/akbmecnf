@@ -24,7 +24,7 @@ import asyncio
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 import config
-from handlers import commands, callbacks, messages
+from handlers import commands, callbacks, messages, addcover
 from opds_client import FlibustaOPDS
 from services.cache import CacheService
 from services.download import DownloadService
@@ -83,7 +83,7 @@ async def process_download_callback_handler(callback):
 @dp.callback_query(lambda c: c.data.startswith("addcover_"), WhitelistFilter())
 async def process_addcover_callback_handler(callback):
     logger.debug(f"Получен callback addcover_ от пользователя {callback.from_user.id}, данные: {callback.data}")
-    await callbacks.process_addcover_callback(callback, opds, cache_service)
+    await addcover.process_addcover_callback(callback, opds, cache_service)
 
 
 @dp.callback_query(lambda c: c.data in ("mode_book", "mode_author"), WhitelistFilter())
