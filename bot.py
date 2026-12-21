@@ -80,6 +80,12 @@ async def process_download_callback_handler(callback):
     await callbacks.process_download_callback(callback, opds, cache_service, download_service)
 
 
+@dp.callback_query(lambda c: c.data.startswith("addcover_"), WhitelistFilter())
+async def process_addcover_callback_handler(callback):
+    logger.debug(f"Получен callback addcover_ от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await callbacks.process_addcover_callback(callback, opds, cache_service)
+
+
 @dp.callback_query(lambda c: c.data in ("mode_book", "mode_author"), WhitelistFilter())
 async def process_mode_callback_handler(callback):
     logger.debug(f"Получен callback выбора режима от пользователя {callback.from_user.id}, данные: {callback.data}")
