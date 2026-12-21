@@ -86,6 +86,18 @@ async def process_mode_callback_handler(callback):
     await callbacks.process_mode_callback(callback, opds, cache_service)
 
 
+@dp.callback_query(lambda c: c.data.startswith("authpage_"), WhitelistFilter())
+async def process_authpage_callback_handler(callback):
+    logger.debug(f"Получен callback authpage_ от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await callbacks.process_authpage_callback(callback)
+
+
+@dp.callback_query(lambda c: c.data.startswith("author_"), WhitelistFilter())
+async def process_author_callback_handler(callback):
+    logger.debug(f"Получен callback author_ от пользователя {callback.from_user.id}, данные: {callback.data}")
+    await callbacks.process_author_callback(callback, opds, cache_service)
+
+
 @dp.callback_query(lambda c: c.data == "back_to_search", WhitelistFilter())
 async def process_back_callback_handler(callback):
     logger.debug(f"Получен callback back_to_search от пользователя {callback.from_user.id}")
